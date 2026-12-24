@@ -3,10 +3,24 @@ TOKEN = YOUR_BOT_TOKEN_HERE
 USER_ID = YOUR_TELEGRAM_USER_ID_HERE
 TIMEZONE_NAME = Europe/Moscow
 
-# (Optional) Leave empty to use local messages.db SQLite.
-# To use cloud database, paste your PostgreSQL Connection URI here (e.g. postgresql://user:password@host:port/dbname).
-DATABASE_URL = 
+# Обязательно. Ключ шифрования сообщений, создаётся командой `python generate_key.py`.
+ENCRYPTION_KEY =
 
-# (Optional) Symmetric encryption key for messages (Fernet AES). 
-# Generate it using `python generate_key.py`. Keep empty for unencrypted mode.
-ENCRYPTION_KEY = 
+# 1 — бот отвечает только USER_ID, 0 — им могут пользоваться и другие.
+PRIVATE_MODE = 1
+
+# Необязательно. Пусто — локальная база messages.db (SQLite).
+# Для облачной базы: postgresql://user:password@host:port/dbname
+DATABASE_URL =
+
+# Необязательно. Публичный адрес бота (https://...) для ссылки доступа ИИ.
+# На Render и Railway определяется сам.
+PUBLIC_URL =
+
+# Необязательно. Расшифровка голосовых: ключ Groq (https://console.groq.com/keys).
+TRANSCRIBE_API_KEY =
+# Другой сервис с API в формате OpenAI:
+# TRANSCRIBE_API_URL = https://api.openai.com/v1
+# TRANSCRIBE_MODEL = whisper-1
+# Модель для расшифровки на своём сервере (см. requirements-whisper.txt):
+# WHISPER_LOCAL_MODEL = base

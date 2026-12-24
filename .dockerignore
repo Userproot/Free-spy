@@ -1,0 +1,7 @@
+.git
+config.ini
+*.db
+downloads/
+tests/
+venv/
+.venv/

@@ -22,3 +22,7 @@ dist/
 test/
 .DS_Store
 
+
+# Files saved by the bot
+downloads/
+.pytest_cache/
