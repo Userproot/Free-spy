@@ -1,3 +1,4 @@
+import ast
 import asyncio
 import json
 import os
@@ -122,9 +123,72 @@ async def test_notification_survives_missing_file(bot):
     await bot.connect(OWNER)
     await bot.receive(OWNER, FRIEND, 1, caption="подпись", **PHOTO)
     bot.session.calls.clear()
-    bot.session.fail["SendPhoto"] = [TelegramBadRequest(SendMessage(chat_id=1, text=""), "wrong file") for _ in range(4)]
+    for method in ("SendPhoto", "SendDocument"):
+        bot.session.fail[method] = [TelegramBadRequest(SendMessage(chat_id=1, text=""), "wrong file") for _ in range(4)]
     await bot.remove(OWNER, FRIEND, [1])
-    assert "подпись" in bot.session.sent()[0].text
+    assert "подпись" in bot.session.sent()[0].text and "файл получить не удалось" in bot.session.sent()[1].text
+    assert os.listdir(main.DOWNLOADS_DIR) == ["PIC"]  # файл не дошёл, поэтому пока не стираем
+
+
+def offline(times=1):
+    return [TelegramNetworkError(SendMessage(chat_id=1, text=""), "Request timeout error") for _ in range(times)]
+
+
+async def test_notifications_wait_for_connection(bot, monkeypatch):
+    monkeypatch.setattr(main, "OFFLINE_RETRY_SEC", (0, 0, 0))
+    await bot.connect(OWNER)
+    await bot.receive(OWNER, FRIEND, 1, text="было")
+    await bot.receive(OWNER, FRIEND, 2, text="удалят")
+    await bot.receive(OWNER, FRIEND, 3, caption="подпись", **PHOTO)
+    bot.session.calls.clear()
+    bot.session.fail["SendMessage"] = offline(3)
+    await bot.edit(OWNER, FRIEND, 1, text="стало")
+    bot.session.fail["SendMessage"] = offline(3)
+    await bot.remove(OWNER, FRIEND, [2])
+    edited, deleted = bot.session.sent()
+    assert "было" in edited.text and "стало" in edited.text and "удалят" in deleted.text
+    # Две попытки с файлом с диска и по file_id, с обычными эмодзи и без: связи нет ни у одной, и только потом она появляется.
+    bot.session.fail["SendPhoto"] = offline(4)
+    await bot.remove(OWNER, FRIEND, [3])
+    assert "подпись" in bot.session.sent("SendPhoto")[-1].caption and not bot.session.sent("SendDocument")
+    assert len(await rows()) == 1 and os.listdir(main.DOWNLOADS_DIR) == []
+
+
+async def test_offline_edit_does_not_lose_next_one(bot, monkeypatch):
+    """Пока первое уведомление ждёт связи, сообщение поправили ещё раз: в обоих должен быть верный старый текст."""
+    monkeypatch.setattr(main, "OFFLINE_RETRY_SEC", (0.2,))
+    await bot.connect(OWNER)
+    await bot.receive(OWNER, FRIEND, 1, text="первый")
+    bot.session.calls.clear()
+    bot.session.fail["SendMessage"] = offline()
+    waiting = asyncio.create_task(bot.edit(OWNER, FRIEND, 1, text="второй"))
+    await asyncio.sleep(0.1)
+    await bot.edit(OWNER, FRIEND, 1, text="третий")
+    await waiting
+    later, first = [sent.text for sent in bot.session.sent()]
+    assert "второй" in later and "третий" in later and "первый" in first and "второй" in first
+
+
+async def test_refusal_is_not_repeated(bot, monkeypatch):
+    """Человек заблокировал бота: ждать нечего."""
+    monkeypatch.setattr(main, "OFFLINE_RETRY_SEC", (100,))
+    from aiogram.exceptions import TelegramEntityTooLarge, TelegramForbiddenError
+    for error in (TelegramForbiddenError(None, "blocked"), TelegramEntityTooLarge(None, "too large")):
+        bot.session.fail["SendMessage"] = [error]
+        with pytest.raises(type(error)):
+            await main.safe_send(bot.bot, OWNER, "x")
+
+
+async def test_forbidden_voice_arrives_as_file(bot):
+    await bot.connect(OWNER)
+    refused = lambda: [TelegramBadRequest(SendMessage(chat_id=1, text=""), "VOICE_MESSAGES_FORBIDDEN") for _ in range(8)]
+    await bot.receive(OWNER, FRIEND, 1, **VOICE)
+    bot.session.calls.clear()
+    bot.session.fail["SendVoice"] = refused()
+    await bot.remove(OWNER, FRIEND, [1])
+    [sent] = bot.session.sent("SendDocument")
+    assert sent.document.filename == "voice.ogg" and sent.disable_content_type_detection and "Удалено голосовое" in sent.caption
+    assert not bot.session.sent() and os.listdir(main.DOWNLOADS_DIR) == [] and await rows() == []
 
 
 async def test_notification_emoji(bot):
@@ -518,7 +582,8 @@ async def test_protected_message_goes_only_to_known_tag(bot, send_protected):
 
 
 async def test_protected_message_is_stored_for_ai(bot, send_protected):
-    await main.AIAccess.issue(OWNER)
+    await main.AIChatDB.set_enabled(OWNER, True)
+    await main.AIChatDB.set_reading(OWNER, True)
     await send_protected(text="секрет")
     row = (await rows())[-1]
     assert row["outgoing"] == 1 and row["user_id"] == FRIEND
@@ -541,30 +606,6 @@ async def test_reply_to_own_protected_media_is_not_saved(bot):
     assert bot.session.sent("SendPhoto", "SendMessage") == []
 
 
-async def test_demo(bot, monkeypatch, tmp_path):
-    """ВРЕМЕННО, удалить вместе с /demo."""
-    monkeypatch.setattr(main, "DOWNLOADS_DIR", str(tmp_path / "files"))
-    real_sleep = asyncio.sleep
-    monkeypatch.setattr(main.asyncio, "sleep", lambda _: real_sleep(0))
-    await bot.direct(OTHER, text="/demo")
-    assert not os.path.exists(tmp_path / "files")
-    bot.session.calls.clear()
-    await bot.direct(OWNER, text="/demo")
-    assert {call.chat_id for call in bot.session.calls} == {OWNER}
-    assert [type(call).__name__ for call in bot.session.calls] == ["SendAnimation"] + [
-        "SendMessage"] * 5 + ["SendPhoto", "SendVoice", "SendVoice"] + ["SendMessage"] * 2 + ["SendPhoto", "SendMessage", "SendPhoto"] + ["SendMessage"] * 3
-    texts = [getattr(call, "text", None) or call.caption for call in bot.session.calls]
-    for number, part in enumerate((
-        "ЭТО LOGISPY", "Завтра в семь", "Ответ на ваше: «Во сколько", "blockquote expandable", "Переслано от", "Удалено сообщений: 3", "Удалено фото", "Удалено голосовое", "Расшифровка",
-        "<s>семь</s>", "Стало", "Изменено фото", "Расшифровано голосовое", "Сохранено фото", "Запрет пересылки", "Пока бота не было в сети", "медиафайлов: 1",
-    )):
-        assert part in texts[number], (part, texts[number])
-    await bot.press(OWNER, "startup_media_yes")
-    assert "Удалено фото" in bot.session.sent("SendPhoto")[-1].caption
-    assert os.listdir(tmp_path / "files") == []
-    assert await rows() == []
-
-
 async def test_startup_digest(bot, monkeypatch):
     await bot.connect(OWNER)
     await bot.receive(OWNER, FRIEND, 1, text="раз")
@@ -581,6 +622,77 @@ async def test_startup_digest(bot, monkeypatch):
     await bot.press(OWNER, "startup_media_yes")
     assert len(bot.session.sent("SendPhoto")) == 1
     assert bot.session.sent("AnswerCallbackQuery")
+
+
+async def test_startup_report_comes_even_without_pause(bot, monkeypatch):
+    """Обновления идут без перерыва, как бывает при многих людях: отчёт всё равно приходит."""
+    monkeypatch.setattr(main, "IS_BOOTING", True)
+    monkeypatch.setattr(main, "BOOT_SEC", 0)
+    monkeypatch.setattr(main, "LAST_STARTUP_UPDATE_TIME", asyncio.get_running_loop().time() + 1000)
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr(main.asyncio, "sleep", lambda _: real_sleep(0))
+    await asyncio.wait_for(main.process_startup_digest(bot.bot), 5)
+    assert not main.IS_BOOTING
+
+
+async def test_old_messages_still_have_working_buttons(bot, monkeypatch, tmp_path):
+    """Сообщения старше двух суток Telegram менять не даёт и присылает без содержимого."""
+    async def press(data):
+        bot.session.calls.clear()
+        await bot.press(OWNER, data, date=0)
+        return bot.session.sent("AnswerCallbackQuery")[0]
+
+    await press("toggle_notify_updates")
+    [screen] = bot.session.sent("SendPhoto")
+    assert "Настройки" in screen.caption
+    assert screen.reply_markup.inline_keyboard[2][0].icon_custom_emoji_id == ui.CROSS_EMOJI
+    assert "слишком старое" in (await press("transcribe")).text
+    assert "больше не работает" in (await press("ai_enable")).text
+    (tmp_path / "PIC").write_bytes(b"x")
+    monkeypatch.setattr(main, "DOWNLOADS_DIR", str(tmp_path))
+    main.PENDING_STARTUP_MEDIA[OWNER] = [{
+        "type": "delete", "media_type": "photo", "file_id": "PIC", "user_fullname": "x", "user_id": FRIEND, "timestamp": "1"}]
+    # Связь пропала ещё на «Отправляю файлы»: они всё равно должны дойти.
+    monkeypatch.setattr(main, "OFFLINE_RETRY_SEC", (0,))
+    bot.session.fail["SendMessage"] = offline()
+    await press("startup_media_yes")
+    assert len(bot.session.sent("SendPhoto")) == 1 and "Готово, файлов: 1." in bot.session.sent()[-1].text
+    assert os.listdir(tmp_path) == []
+    await press("startup_media_no")
+    assert "уже отправлены" in bot.session.sent()[-1].text
+
+
+async def test_command_in_caption(bot):
+    await bot.direct(OWNER, caption="/settings@spy_bot", **PHOTO)
+    assert "Настройки" in bot.session.sent("SendPhoto")[-1].caption
+
+
+@pytest.mark.parametrize("content, text", [
+    ({"story": {"chat": {"id": 5, "type": "private"}, "id": 1}}, "[История]"),
+    ({"checklist": {"title": "Купить", "tasks": [{"id": 1, "text": "молоко"}, {"id": 2, "text": "хлеб"}]}}, "[Список] Купить: молоко; хлеб"),
+    ({"game": {"title": "Змейка", "description": "d", "photo": []}}, "[Игра] Змейка"),
+    ({"rich_message": {"blocks": [
+        {"type": "heading", "text": "Планы", "size": 1},
+        {"type": "paragraph", "text": ["Встреча ", {"type": "bold", "text": "в семь"}, " у метро"]},
+        {"type": "list", "items": [{"label": "•", "blocks": [{"type": "paragraph", "text": "взять зонт"}]}]},
+    ]}}, "Планы\nВстреча в семь у метро\n• взять зонт"),
+])
+async def test_deleted_message_is_never_empty(bot, content, text):
+    await bot.connect(OWNER)
+    await bot.receive(OWNER, FRIEND, 1, **content)
+    await bot.remove(OWNER, FRIEND, [1])
+    assert f"<b>{text}</b>" in bot.session.sent()[-1].text
+
+
+async def test_deletion_is_reported_after_key_change(bot, monkeypatch):
+    await bot.connect(OWNER)
+    await bot.receive(OWNER, FRIEND, 1, text="ответ", forward_origin={"type": "hidden_user", "date": 1, "sender_user_name": "Автор"},
+                      reply_to_message=bot.business(OWNER, FRIEND, 9, outgoing=True, text="вопрос"))
+    monkeypatch.setattr(main, "cipher_suite", main.Fernet(main.Fernet.generate_key()))
+    bot.session.calls.clear()
+    await bot.remove(OWNER, FRIEND, [1])
+    [sent] = bot.session.sent()
+    assert "Удалено сообщение" in sent.text and await rows() == []
 
 
 # --- Изоляция и ИИ ---
@@ -606,86 +718,32 @@ async def test_outgoing_is_stored_only_for_ai(bot):
     await bot.connect(OWNER)
     await bot.receive(OWNER, FRIEND, 1, outgoing=True, text="до")
     assert await rows() == []
-    await main.AIAccess.issue(OWNER)
+    await main.AIChatDB.set_enabled(OWNER, True)
+    await main.AIChatDB.set_reading(OWNER, True)
     await bot.receive(OWNER, FRIEND, 2, outgoing=True, text="после")
     await bot.receive(OWNER, FRIEND, 3, text="ответ")
     bot.session.calls.clear()
     await bot.remove(OWNER, FRIEND, [2, 3])
     assert len(bot.session.sent()) == 1 and "ответ" in bot.session.sent()[0].text
-    history = await main.ChatArchive.get_history(OWNER, FRIEND, 10)
-    assert [m["text"] for m in history] == ["после", "ответ"] and all("deleted_at" in m for m in history)
-    await bot.receive(OWNER, FRIEND, 4, text="живое")
-    await main.AIAccess.revoke(OWNER)
-    assert [r["message_id"] for r in await rows()] == [4]
+    assert await rows() == []
 
 
-async def test_ai_link_works_once_and_can_be_revoked(bot):
-    await bot.press(OWNER, "ai_enable")
-    text = bot.session.sent("EditMessageText")[-1].text
-    token = text.split("/mcp/")[1].split("<")[0]
-    assert await main.AIAccess.find_owner(token) == OWNER
-    assert token not in json.dumps(await rows("SELECT * FROM ai_access"))
-    await bot.press(OWNER, "ai_enable")
-    assert await main.AIAccess.find_owner(token) is None
-    await bot.press(OWNER, "ai_disable")
-    assert await main.AIAccess.get(OWNER) is None
-
-
-async def test_mcp_with_official_client(bot, monkeypatch):
-    from mcp import Client
-
-    await bot.connect(OWNER)
-    await bot.connect(OTHER)
-    token, other_token = await main.AIAccess.issue(OWNER), await main.AIAccess.issue(OTHER)
-    now = int(datetime.now(timezone.utc).timestamp())
-    await bot.receive(OWNER, FRIEND, 1, name="Алёна", date=now - 86400 * 3, text="Купи ёлку")
-    await bot.receive(OWNER, FRIEND, 2, name="Алёна", outgoing=True, date=now, text="Уже купил")
-    await bot.receive(OTHER, 200, 1, text="чужая елку тайна")
-
+async def test_web_page_for_hosting(monkeypatch):
+    """Хостинг и UptimeRobot проверяют, что бот жив. Старая ссылка для Claude больше ничего не отдаёт."""
     import socket
+
+    import aiohttp
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     monkeypatch.setattr(main, "PORT", port)
+    monkeypatch.setattr(main, "HOST", "127.0.0.1")
     await main.start_web_server()
     try:
-        async def ask(tool, tok=token, **args):
-            async with Client(f"http://127.0.0.1:{port}/mcp/{tok}") as client:
-                result = await client.call_tool(tool, args)
-                assert not result.is_error, result.content
-                text = result.content[0].text
-                assert "\\u04" not in text  # кириллица не раздувается в \\uXXXX
-                return json.loads(text)
-
-        async with Client(f"http://127.0.0.1:{port}/mcp/{token}") as client:
-            tools = (await client.list_tools()).tools
-            assert {t.name for t in tools} == {"list_chats", "get_messages", "search_messages"}
-            assert all(t.annotations.read_only_hint for t in tools)
-
-        [chat] = (await ask("list_chats", query="алена"))["chats"]
-        assert chat["chat_id"] == FRIEND and chat["messages"] == 2
-        messages = (await ask("get_messages", chat_id=FRIEND))["messages"]
-        assert [m["text"] for m in messages] == ["Купи ёлку", "Уже купил"]
-        assert messages[1]["from"].startswith("me")
-        yesterday = (datetime.now() - timedelta(days=1)).date().isoformat()
-        assert len((await ask("get_messages", chat_id=FRIEND, since=yesterday))["messages"]) == 1
-        found = await ask("search_messages", query="ЕЛКУ")
-        assert [m["text"] for m in found["matches"]] == ["Купи ёлку"] and found["searched_whole_history"]
-        assert (await ask("get_messages", tok=other_token, chat_id=FRIEND))["messages"] == []
-
-        import aiohttp
-        async with aiohttp.ClientSession() as http:
-            for path, status in (("/", 200), ("/mcp", 404), ("/mcp/wrong", 404), ("/mcp/" + token + "/x", 404)):
-                async with http.post(f"http://127.0.0.1:{port}{path}") if path != "/" else http.get(
-                        f"http://127.0.0.1:{port}/") as response:
+        async with aiohttp.ClientSession(f"http://127.0.0.1:{port}") as http:
+            for method, path, status in (("GET", "/", 200), ("HEAD", "/", 200), ("POST", "/mcp/token", 404)):
+                async with http.request(method, path) as response:
                     assert response.status == status, path
-            # Старый протокол с initialize, на нём ещё работает часть клиентов.
-            async with http.post(
-                f"http://127.0.0.1:{port}/mcp/{token}", headers={"Accept": "application/json, text/event-stream"},
-                json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
-                    "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}},
-            ) as response:
-                assert (await response.json())["result"]["protocolVersion"] == "2025-06-18"
     finally:
         await main.stop_web_server()
 
@@ -708,8 +766,6 @@ async def test_all_screens_render(bot, monkeypatch):
     await bot.direct(OWNER, text="/start")
     for name in ("welcome", "home", "connect", "settings", "ai", "aikey", "security", "mirror", "protect", "protectto", "media"):
         await bot.press(OWNER, f"menu_{name}")
-    await bot.press(OWNER, "ai_enable")
-    await bot.press(OWNER, "menu_ai")
     for text in main.LEGACY_BUTTONS:
         await bot.direct(OWNER, text=text)
     for key in main.UserSettingsDB.DEFAULTS:
@@ -726,7 +782,7 @@ async def test_start_message(bot):
     await bot.direct(OWNER, text="/help")
     [first] = bot.session.sent("SendAnimation")
     assert ui.without_custom_emoji(first.caption).startswith(
-        "<blockquote expandable><b>ЧТО УМЕЕТ</b>\n<b>@logispy_bot</b>\n\n<b>v.2.0</b> <i>(текущая версия)</i>\n\n❶ ")
+        "<blockquote expandable><b>ЧТО УМЕЕТ</b>\n<b>@logispy_bot</b>\n\n<b>v.2.1</b> <i>(текущая версия)</i>\n\n❶ ")
     assert first.caption.endswith(
         f'<a href="{ui.REPO_URL}">github</a> <tg-emoji emoji-id="5456274316230439803">🐙</tg-emoji></blockquote>')
     assert not bot.session.sent("EditMessageCaption")
@@ -817,7 +873,7 @@ async def test_settings_show_what_is_on(bot):
 async def test_privacy_screen(bot, monkeypatch):
     await bot.press(OWNER, "menu_security")
     screen = bot.session.sent("EditMessageMedia")[-1]
-    assert "<b>ПРИВАТНОСТЬ</b>" in screen.media.caption and "Через 30 дней" in screen.media.caption and "❺ Ваши сообщения хранит" in screen.media.caption and "❻" not in screen.media.caption
+    assert "<b>ПРИВАТНОСТЬ</b>" in screen.media.caption and "имена стираются через 30 дней" in screen.media.caption and "❺ Ваши сообщения хранит" in screen.media.caption and "❻" not in screen.media.caption
     assert [line.count("<tg-emoji") for line in screen.media.caption.split("\n")[:4]] == [3, 3, 3, 0]
     assert ui.without_custom_emoji(screen.media.caption).startswith("<b>ПРИВАТНОСТЬ</b>\n\n❶ ")
     (github, render), (back,) = screen.reply_markup.inline_keyboard
@@ -939,7 +995,7 @@ async def test_ai_checks_facts(bot, monkeypatch, ai, caplog):
     # Ссылки только на то, на что сослался ИИ, по одной на источник, и адреса берутся из поиска.
     assert answer.text == (
         f'{ROBOT} <b>Правда, банан это ягода. Проверено</b>\n\n'
-        '🔎 <a href="https://x/4?a=1&amp;b=2">Газета &lt;b&gt;</a>, <a href="https://x/3?a=1&amp;b=2">Википедия</a>')
+        f'{ui.SOURCES} <a href="https://x/4?a=1&amp;b=2">Газета &lt;b&gt;</a>, <a href="https://x/3?a=1&amp;b=2">Википедия</a>')
     assert queries == ["банан ягода"] and "банан ягода" not in caplog.text
     (first, _), (second, prompt) = prompts
     assert "ПОИСК: запрос" in first and "ПОИСК: запрос" not in second and "Поиск уже сделан" in second
@@ -966,6 +1022,8 @@ async def test_ai_checks_facts(bot, monkeypatch, ai, caplog):
     "x = int(input())\nfor i in range(x):\n    print(i)",
     "SELECT * FROM users\nINSERT INTO users VALUES (1)",
     "Сначала так:\npip install aiogram\ngit clone x",
+    "int total = sum(1, 2);\nshow(total);",
+    "итог: console\n$name = 'Аня';\necho($name);",
 ])
 async def test_ai_never_sends_code(bot, ai, monkeypatch, code):
     async def ask(system, prompt):
@@ -981,6 +1039,9 @@ async def test_ai_never_sends_code(bot, ai, monkeypatch, code):
     "Договорились на 19:00. Осталось без ответа:\n• кто купит билеты;\n• где встречаемся (центр или вокзал);\n• сколько с человека.",
     "Расхождение одно:\nв 14:20 названа сумма 5000 (без доставки),\nв 18:05 уже 5600 (с доставкой).\n\nЦена = товар + доставка.",
     "Обсуждали питон: спорили, нужен ли import в начале файла. Решили спросить у друга :)\n\nТон спокойный {почти}",
+    "Договорились так:\n• среда (вечер);\n• пятница (утро);\n• суббота (весь день).",
+    "Кто что сказал:\n1. Он приедет (5 мая);\n2. Деньги вернёт (до 10 мая);",
+    "Цены = за штуку (без доставки);\nсрок = неделя (рабочая);",
     "If you mean the meeting:\nit was moved to Friday.\nFor both of you: the place is the same.",
 ])
 async def test_ordinary_answers_are_not_code(text):
@@ -1037,6 +1098,30 @@ async def test_ai_private_answer(bot, ai):
     bot.session.fail["DeleteBusinessMessages"] = [TelegramBadRequest(SendMessage(chat_id=1, text="x"), "no rights")]
     await say(bot, 11, text=".ai мне ещё вопрос")
     assert "удалите её сами" in warnings(bot)[-1]
+
+
+async def test_private_question_never_stays_in_chat(bot, ai, monkeypatch):
+    """ИИ отказал, а собеседник вопрос всё равно видеть не должен. Владельцу он возвращается целиком."""
+    question = "он мне врёт? " * 100
+    removed = lambda: [c.message_ids[0] for c in bot.session.sent("DeleteBusinessMessages")]
+    await main.SystemStateDB.set_value(f"ai_trial_{OWNER}", str(ui.AI_TRIAL_LIMIT))
+    await say(bot, 10, text=f".ai мне {question}")
+    assert removed() == [10] and "запросов кончились" in warnings(bot)[-1] and question.strip() in warnings(bot)[-1]
+    await main.AIChatDB.set_enabled(OWNER, False)
+    await say(bot, 11, text=".ai мне вопрос")
+    assert removed() == [10, 11] and "выключена" in warnings(bot)[-1]
+    # Команда была подписью: вместе с ней пропало бы и фото, поэтому только предупреждаем.
+    await say(bot, 12, caption=".ai мне что тут?", **PHOTO)
+    assert removed() == [10, 11] and "собеседник его видит" in warnings(bot)[-1]
+
+
+async def test_unexpected_ai_error_is_reported(bot, ai, monkeypatch):
+    async def ask(system, prompt):
+        raise KeyError("choices")
+    monkeypatch.setattr(main.ai_chat, "ask", ask)
+    await say(bot, 10, text=".ai вопрос")
+    assert "что-то сломалось" in warnings(bot)[-1] and not main._ai_busy
+    assert await main.AIChatDB.trial_left(OWNER) == ui.AI_TRIAL_LIMIT
 
 
 async def test_ai_reads_chat_only_after_permission(bot, ai):
@@ -1207,6 +1292,31 @@ async def test_ai_answer_is_not_lost(bot, ai):
     await say(bot, 10, text=".ai вопрос")
     [answer] = bot.session.sent()
     assert answer.chat_id == OWNER and "не дал ответить в этом чате" in answer.text and "Ответ &lt;b&gt;" in answer.text
+    assert "24 часа" in answer.text and not answer.reply_markup
+    assert '<tg-emoji emoji-id="6039573425268201570">❓</tg-emoji> вопрос' in answer.text
+
+
+async def test_ai_names_missing_rights(bot, ai):
+    async def refused(message_id, text, **rights):
+        bot.session.calls.clear()
+        bot.session.rights = rights
+        await say(bot, message_id, text=text)
+        [answer] = bot.session.sent()
+        assert answer.chat_id == OWNER and "Ответ &lt;b&gt;" in answer.text
+        return answer
+
+    invalid = [TelegramBadRequest(SendMessage(chat_id=1, text="x"), "BUSINESS_PEER_INVALID") for _ in range(2)]
+    bot.session.fail["SendMessage"] = list(invalid)
+    answer = await refused(10, ".ai вопрос", can_read_messages=True)
+    assert "нет права отвечать" in answer.text and "24 часа" not in answer.text
+    assert answer.reply_markup.inline_keyboard[0][0].url == "tg://settings/edit"
+    # Право есть, а Telegram всё равно отказал: ни права, ни сутки не виним.
+    bot.session.fail["SendMessage"] = list(invalid)
+    answer = await refused(11, ".ai вопрос", can_reply=True)
+    assert "не дал ответить" in answer.text and "права" not in answer.text and "24 часа" not in answer.text
+    bot.session.fail["DeleteBusinessMessages"] = [TelegramBadRequest(SendMessage(chat_id=1, text="x"), "no rights")]
+    answer = await refused(12, ".ai мне вопрос", can_reply=True)
+    assert "нет права удалять" in answer.text
 
 
 async def test_ai_thinking_never_stays_in_chat(bot, ai, monkeypatch):
@@ -1393,11 +1503,11 @@ async def test_startup_notice(bot):
     await main.notify_startup(bot.bot, now)
     notice = bot.session.sent("SendMessage")[-1]
     assert notice.chat_id == OWNER and notice.parse_mode == "html"
-    assert notice.text == f'<tg-emoji emoji-id="{ui.ONLINE_EMOJI}">🟢</tg-emoji> <b>Бот перезапущен, v.2.0</b>'
+    assert notice.text == f'<tg-emoji emoji-id="{ui.ONLINE_EMOJI}">🟢</tg-emoji> <b>Бот перезапущен, v.2.1</b>'
     bot.session.fail["SendMessage"] = [TelegramBadRequest(method=None, message="DOCUMENT_INVALID")]
     await main.notify_startup(bot.bot, None)
     notice = bot.session.sent("SendMessage")[-1]
-    assert notice.text == "🟢 <b>Бот запущен, v.2.0</b>" and notice.parse_mode == "html"
+    assert notice.text == "🟢 <b>Бот запущен, v.2.1</b>" and notice.parse_mode == "html"
 
 
 PICTURE = {"photo": [{"file_id": "p", "file_unique_id": "p", "width": 16, "height": 9}], "caption": "x"}
@@ -1423,9 +1533,73 @@ async def test_connect_window_is_deleted_after_connection(bot):
     await bot.connect(OWNER)
     assert [c.message_id for c in bot.session.sent("DeleteMessage")] == [7]
     notice = bot.session.sent()[-1]
-    assert notice.text == "👁 <b>Бот подключён</b>"
+    assert notice.text == f"{ui.CONNECTED} <b>Бот подключён</b>"
     assert notice.reply_markup.inline_keyboard[0][0].callback_data == "menu_home"
+    # Права или чаты поменяли: новое уведомление сменяет прошлое, а не копится.
     await bot.connect(OWNER)
+    await bot.connect(OWNER)
+    assert len(bot.session.sent("DeleteMessage")) == 3 and len(bot.session.sent()) == 3
+
+
+async def test_connect_tells_missing_rights(bot):
+    async def connect(**rights):
+        await bot.connect(OWNER, **rights)
+        notice = bot.session.sent()[-1]
+        return notice.text, [b.url or b.callback_data for row in notice.reply_markup.inline_keyboard for b in row]
+
+    both = ["tg://settings/edit", "menu_home"]
+    text, buttons = await connect(can_read_messages=True)
+    assert "не хватает разрешений" in text and "❶ <b>Ответы на сообщения</b>" in text and "❷ <b>Удаление входящих</b>" in text and buttons == both
+    text, buttons = await connect(can_reply=True)
+    assert "❶ <b>Удаление входящих</b>" in text and "Ответы" not in text and "❷" not in text and buttons == both
+    # «Удаление исходящих» касается только сообщений самого бота: точку владельца с ним не убрать.
+    text, _ = await connect(can_reply=True, can_delete_sent_messages=True)
+    assert "❶ <b>Удаление входящих</b>" in text
+    text, _ = await connect(can_delete_all_messages=True)
+    assert "❶ <b>Ответы на сообщения</b>" in text and "Удаление" not in text
+    # Права включили: Telegram присылает подключение ещё раз, и бот больше не жалуется.
+    assert await connect() == (f"{ui.CONNECTED} <b>Бот подключён</b>", ["menu_home"])
+
+
+async def test_missing_rights_notice_is_deleted(bot):
+    deleted = lambda: [c.message_id for c in bot.session.sent("DeleteMessage")]
+    window = lambda: main.SystemStateDB.get_value(f"connect_window_{OWNER}")
+
+    await bot.connect(OWNER, can_read_messages=True)
+    first = int(await window())
+    # Включили только одно право: старое предупреждение сменяется новым, а не копится.
+    await bot.connect(OWNER, can_reply=True)
+    second = int(await window())
+    assert deleted() == [first] and second != first
+    await bot.connect(OWNER)
+    third = int(await window())
+    assert deleted() == [first, second]
+    assert bot.session.sent()[-1].text == f"{ui.CONNECTED} <b>Бот подключён</b>"
+
+    # Из предупреждения ушли в меню: это сообщение теперь меню, удалять его нельзя.
+    await main.SystemStateDB.set_value(f"connect_window_{OWNER}", "7")
+    await bot.press(OWNER, "menu_home")
+    await bot.connect(OWNER)
+    assert deleted() == [first, second] and third
+
+
+async def test_disconnect_notice(bot):
+    gone = {"id": f"conn{OWNER}", "user": bot.user(OWNER), "user_chat_id": OWNER, "date": 1, "is_enabled": False}
+    await bot.connect(OWNER, can_reply=True)
+    await bot.feed(business_connection=gone)
+    # Предупреждение о правах отключённому боту тоже ни к чему.
+    assert len(bot.session.sent("DeleteMessage")) == 1
+    assert bot.session.sent()[-1].text.startswith('<tg-emoji emoji-id="6042029429301973188">⚪️</tg-emoji> <b>Бот отключён')
+    # Кастомный эмодзи не приняли: сообщение приходит с обычным.
+    bot.session.fail["SendMessage"] = [TelegramBadRequest(method=None, message="DOCUMENT_INVALID")]
+    await bot.feed(business_connection=gone)
+    assert bot.session.sent()[-1].text.startswith("⚪️ <b>Бот отключён")
+
+
+async def test_rights_enabled_one_after_another(bot):
+    await asyncio.gather(bot.connect(OWNER, can_reply=True), bot.connect(OWNER))
+    first, last = bot.session.sent()
+    assert "не хватает" in first.text and "не хватает" not in last.text
     assert len(bot.session.sent("DeleteMessage")) == 1
 
 
@@ -1481,8 +1655,6 @@ async def test_menu_changes_inside_one_message(bot, monkeypatch, tmp_path):
     changed = len(bot.session.sent("EditMessageMedia"))
     await bot.press(OWNER, "toggle_notify_startup", **PICTURE)
     assert "Настройки" in bot.session.sent("EditMessageCaption")[-1].caption
-    await bot.press(OWNER, "ai_enable", **PICTURE)
-    assert "/mcp/" in bot.session.sent("EditMessageCaption")[-1].caption
     # Нужная GIF уже в сообщении: её тоже не трогаем.
     main._pictures[(str(tmp_path / "start.gif"), os.path.getmtime(tmp_path / "start.gif"))] = main.types.PhotoSize(
         file_id="p", file_unique_id="p", width=16, height=9)
@@ -1552,8 +1724,12 @@ async def test_upgrade_from_previous_version(bot):
         key = "SERIAL PRIMARY KEY" if main.DATABASE_URL else "INTEGER PRIMARY KEY"
         c.execute(f"CREATE TABLE messages (id {key}, user_id BIGINT, message_id BIGINT, message_text TEXT, "
                   "timestamp TEXT, media_type TEXT DEFAULT 'text', file_id TEXT, forward_info TEXT)")
-        c.execute(main.q("INSERT INTO messages (user_id, message_id, message_text, timestamp) VALUES (?, ?, ?, ?)"),
-                  [FRIEND, 1, main.encrypt_text("из старой версии"), datetime.now(timezone.utc).isoformat()])
+        c.execute(main.q("INSERT INTO messages (user_id, message_id, message_text, timestamp, forward_info) VALUES (?, ?, ?, ?, ?)"),
+                  [FRIEND, 1, main.encrypt_text("из старой версии"), datetime.now(timezone.utc).isoformat(),
+                   json.dumps({"sender_name": "Автор", "sender_id": 5}, ensure_ascii=False)])
+        c.execute("DROP TABLE chats")
+        c.execute("CREATE TABLE chats (owner_id BIGINT, chat_id BIGINT, profile TEXT, PRIMARY KEY (owner_id, chat_id))")
+        c.execute(main.q("INSERT INTO chats VALUES (?, ?, ?)"), [OWNER, 7, main.encrypt_text('{"name": "Давний"}')])
         c.execute("CREATE TABLE user_settings (user_id BIGINT PRIMARY KEY, notify_updates INTEGER DEFAULT 1, "
                   "notify_startup INTEGER DEFAULT 1)")
         c.execute("INSERT INTO user_settings VALUES (1, 0, 1)")
@@ -1562,10 +1738,13 @@ async def test_upgrade_from_previous_version(bot):
     await main.init_db()  # повторный запуск ничего не ломает
     assert (await main.UserSettingsDB.get_settings(OWNER)) == {
         "delete_reply": 1, "auto_transcribe": 0, "auto_video": 0, "notify_startup": 1, "notify_updates": 0}
+    # Автор пересланного сообщения раньше лежал без шифра.
+    [row] = await rows()
+    assert "Автор" not in row["forward_info"] and "Автор" in main.decrypt_text(row["forward_info"])
+    assert await main.ChatsDB.get_profiles(OWNER) == {7: {"name": "Давний"}}
     await bot.connect(OWNER)
-    assert await main.ChatArchive.list_chats(OWNER, "", 10) == []
     await bot.remove(OWNER, FRIEND, [1])
-    assert "из старой версии" in bot.session.sent()[-1].text and await rows() == []
+    assert "из старой версии" in bot.session.sent()[-1].text and "Автор" in bot.session.sent()[-1].text and await rows() == []
 
 
 async def test_cleanup_removes_only_old(bot):
@@ -1575,6 +1754,31 @@ async def test_cleanup_removes_only_old(bot):
     await bot.receive(OWNER, FRIEND, 2, text="новое")
     await main.MessageStore.delete_old_messages((datetime.now(timezone.utc) - timedelta(days=30)).isoformat())
     assert [r["message_id"] for r in await rows()] == [2] and os.listdir(main.DOWNLOADS_DIR) == []
+    # Имена собеседников стираются через те же 30 дней после последнего сообщения.
+    await main.run_db(lambda c: c.execute(main.q("INSERT INTO chats VALUES (?, ?, ?, ?)"), [OWNER, 7, "x", "2020-01-01T00:00:00+00:00"]))
+    await main.MessageStore.delete_old_messages((datetime.now(timezone.utc) - timedelta(days=30)).isoformat())
+    assert [r["chat_id"] for r in await rows("SELECT * FROM chats")] == [FRIEND]
+
+
+async def test_forget_everything(bot):
+    """После отключения переписку можно стереть сразу. Чужую это не трогает."""
+    gone = {"id": f"conn{OWNER}", "user": bot.user(OWNER), "user_chat_id": OWNER, "date": 1, "is_enabled": False}
+    for owner in (OWNER, OTHER):
+        await bot.connect(owner)
+        await bot.receive(owner, FRIEND, 1, text="привет")
+    await bot.receive(OWNER, FRIEND, 2, **PHOTO)
+    await bot.feed(business_connection=gone)
+    notice = bot.session.sent()[-1]
+    assert "сотрётся сама через 30 дней" in notice.text and notice.reply_markup.inline_keyboard[0][0].callback_data == "forget_ask"
+    await bot.press(OWNER, "forget_ask")
+    question = bot.session.sent("EditMessageText")[-1]
+    assert [b.callback_data for b in question.reply_markup.inline_keyboard[0]] == ["forget_yes", "forget_no"]
+    await bot.press(OWNER, "forget_no")
+    assert "Бот отключён" in bot.session.sent("EditMessageText")[-1].text and len(await rows()) == 3
+    await bot.press(OWNER, "forget_yes")
+    assert "Переписка стёрта" in bot.session.sent("EditMessageText")[-1].text
+    assert [r["owner_id"] for r in await rows()] == [OTHER] and os.listdir(main.DOWNLOADS_DIR) == []
+    assert [r["owner_id"] for r in await rows("SELECT * FROM chats")] == [OTHER]
 
 
 @pytest.mark.skipif(not main.DATABASE_URL, reason="только PostgreSQL")
@@ -1619,8 +1823,7 @@ async def test_auto_transcription(bot, speech):
     notice = bot.session.sent()[-1].text
     assert "привет, это голосовое" in notice and notice.startswith(f"{ui.VOICE} <b>Расшифровано голосовое</b>\n{ui.PERSON} ")
     assert f"<code>{FRIEND}</code>\n{ui.TIME} <b>" in notice
-    found = await main.ChatArchive.search(OWNER, "голосовое", None, 10)
-    assert [m["message_id"] for m in found["matches"]] == [2]
+    assert [main.decrypt_text(row["transcript"]) for row in await rows()] == [None, "привет, это голосовое"]
     await bot.remove(OWNER, FRIEND, [1, 2])
     plain, transcribed = bot.session.sent("SendVoice")
     assert plain.reply_markup.inline_keyboard[0][0].icon_custom_emoji_id == ui.VOICE_EMOJI
@@ -1705,7 +1908,9 @@ async def test_video_from_chat_link(bot, monkeypatch):
     await link(1, "https://youtu.be/off")
     assert not asked  # по умолчанию выключено
     await main.UserSettingsDB.toggle(OWNER, "auto_video")
-    await main.AIAccess.issue(OWNER)  # свои сообщения бот теперь тоже разбирает, но ссылки из них не качает
+    # Свои сообщения бот теперь тоже разбирает, но ссылки из них не качает.
+    await main.AIChatDB.set_enabled(OWNER, True)
+    await main.AIChatDB.set_reading(OWNER, True)
     await link(2, "https://youtu.be/mine", outgoing=True)
     await bot.receive(OWNER, FRIEND, 3, text="без ссылки")
     assert not asked
@@ -1809,3 +2014,29 @@ async def test_split_text_keeps_everything():
     for text in ("слово " * 3000, "😀" * 5000, "a" * 9000, ""):
         chunks = ui.split_text(text)
         assert "".join(chunks) == text and all(ui.utf16_len(c) <= ui.QUOTE_LIMIT for c in chunks)
+
+
+# --- Обычные эмодзи ---
+
+# Кастомными быть не могут: названия старых кнопок и метка ответов ИИ.
+PLAIN_EMOJI_NEEDED = {*main.LEGACY_BUTTONS, main.AI_MARK}
+
+
+async def test_no_new_plain_emoji():
+    """Показывает место, где в текст бота попал обычный эмодзи вместо ui._custom_emoji."""
+    emoji = re.compile("[\U0001F000-\U0001FAFF\u203C\u2049\u2139\u231A-\u23FF\u25AA-\u25FE\u2600-\u2712\u2716-\u2767\u2795-\u27BF\u2B00-\u2BFF]")
+    found = []
+    for name in ("ui.py", "main.py", "ai.py", "downloader.py", "transcriber.py"):
+        tree = ast.parse(open(os.path.join(os.path.dirname(main.__file__), name), encoding="utf-8").read())
+        skip = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and getattr(node.func, "id", getattr(node.func, "attr", "")) == "_custom_emoji":
+                skip |= {id(child) for child in ast.walk(node)}
+            elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
+                skip.add(id(node.value))  # описание функции
+        found += [
+            f"{name}:{node.lineno} {node.value[:60]!r}" for node in ast.walk(tree)
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in skip
+            and emoji.search(node.value) and node.value not in PLAIN_EMOJI_NEEDED
+        ]
+    assert found == []

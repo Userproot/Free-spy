@@ -160,6 +160,8 @@ final class Library: ObservableObject {
     static let folder = ProcessInfo.processInfo.environment["BOTRUNNER_HOME"].map { URL(fileURLWithPath: $0) }
         ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Bot Runner")
     private static let file = folder.appendingPathComponent("bots.json")
+    /// Ключи шифрования ботов, которых убрали из списка: папка → ключ. Без ключа не прочитать сообщения, которые бот уже сохранил.
+    private static let keysFile = folder.appendingPathComponent("keys.json")
 
     @Published private(set) var runners: [BotRunner] = []
     @Published var selected: UUID?
@@ -170,7 +172,12 @@ final class Library: ObservableObject {
         if let data = try? Data(contentsOf: Self.file), let bots = try? JSONDecoder().decode([Bot].self, from: data) {
             runners = bots.map(makeRunner)
             selected = runners.first?.id
-        } else if let folder = Bundle.main.object(forInfoDictionaryKey: "DefaultBot") as? String {
+            return
+        }
+        // Список не прочитался. Откладываем файл, чтобы не записать поверх него: внутри токены и ключи шифрования.
+        let broken = Self.folder.appendingPathComponent("bots.broken-\(Int(Date().timeIntervalSince1970)).json")
+        try? FileManager.default.moveItem(at: Self.file, to: broken)
+        if let folder = Bundle.main.object(forInfoDictionaryKey: "DefaultBot") as? String {
             add(URL(fileURLWithPath: folder))
         }
     }
@@ -189,7 +196,9 @@ final class Library: ObservableObject {
             return
         }
         let project = Project(folder: folder)
-        let runner = makeRunner(Bot(folder: folder.path, command: project.command, fields: project.basicFields(project.scan())))
+        var bot = Bot(folder: folder.path, command: project.command, fields: project.basicFields(project.scan()))
+        bot.encryptionKey = Self.keptKeys[folder.path]
+        let runner = makeRunner(bot)
         runners.append(runner)
         selected = runner.id
         save()
@@ -197,15 +206,30 @@ final class Library: ObservableObject {
 
     func remove(_ runner: BotRunner) {
         guard !runner.isRunning else { return }
+        if let key = runner.bot.encryptionKey {
+            var keys = Self.keptKeys
+            keys[runner.bot.folder] = key
+            // Ключ не сохранился: бота лучше оставить в списке.
+            guard Self.write(keys, to: Self.keysFile) else { return }
+        }
         runners.removeAll { $0 === runner }
         selected = runners.first?.id
         save()
     }
 
     func save() {
-        guard let data = try? JSONEncoder().encode(runners.map(\.bot)) else { return }
-        try? data.write(to: Self.file, options: .atomic)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: Self.file.path)
+        Self.write(runners.map(\.bot), to: Self.file)
+    }
+
+    private static var keptKeys: [String: String] {
+        (try? Data(contentsOf: keysFile)).flatMap { try? JSONDecoder().decode([String: String].self, from: $0) } ?? [:]
+    }
+
+    @discardableResult
+    private static func write(_ value: some Encodable, to file: URL) -> Bool {
+        guard let data = try? JSONEncoder().encode(value), (try? data.write(to: file, options: .atomic)) != nil else { return false }
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        return true
     }
 }
 
@@ -717,7 +741,8 @@ struct BotView: View {
     private func remove() {
         let alert = NSAlert()
         alert.messageText = "Убрать «\(runner.bot.name)» из списка?"
-        alert.informativeText = "Программа забудет токен и другие поля. Папка с ботом останется на месте."
+        alert.informativeText = "Программа забудет токен и другие поля. Папка с ботом останется на месте"
+            + (runner.bot.encryptionKey == nil ? "." : ", а ключ шифрования на этом Mac: без него не прочитать сохранённые сообщения.")
         alert.addButton(withTitle: "Убрать")
         alert.addButton(withTitle: "Отмена")
         if alert.runModal() == .alertFirstButtonReturn { library.remove(runner) }

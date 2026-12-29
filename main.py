@@ -2,7 +2,6 @@ import asyncio
 import configparser
 import contextlib
 import gc
-import hashlib
 import json
 import logging
 import os
@@ -19,11 +18,14 @@ from datetime import datetime, timedelta, timezone
 from html import escape
 from typing import Any, Awaitable, Callable, Union
 
+import aiohttp
 import pytz
-import uvicorn
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router, types
-from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter
-from aiogram.filters import Command, CommandStart
+from aiogram.exceptions import (
+    TelegramBadRequest, TelegramEntityTooLarge, TelegramNetworkError, TelegramRetryAfter, TelegramServerError,
+)
+from aiogram.filters import Command, CommandObject, CommandStart
+from aiohttp import web
 from cryptography.fernet import Fernet
 from pydantic import BaseModel
 
@@ -31,7 +33,6 @@ import downloader
 import ui
 import websearch
 from ai import AIChat, AIError, find_provider
-from mcp_server import build_app
 from transcriber import Transcriber, TranscriptionError
 
 try:
@@ -92,14 +93,6 @@ DB_PATH = "messages.db"
 if os.path.basename(BASE_DIR) == "test":
     DB_PATH = os.path.join(os.path.dirname(BASE_DIR), "messages.db")
 
-_railway_domain = os.environ.get("RAILWAY_PUBLIC_DOMAIN")
-PUBLIC_URL = (
-    get_option("PUBLIC_URL")
-    or os.environ.get("RENDER_EXTERNAL_URL")
-    or (f"https://{_railway_domain}" if _railway_domain else "")
-    or f"http://localhost:{PORT}"
-).rstrip("/")
-
 MEMORY_GC_THRESHOLD_MB = int(os.getenv("MEMORY_GC_THRESHOLD_MB", "150"))
 MEMORY_KILL_THRESHOLD_MB = int(os.getenv("MEMORY_KILL_THRESHOLD_MB", "400"))
 CLEANUP_DAYS = int(os.getenv("CLEANUP_DAYS", "30"))
@@ -108,7 +101,6 @@ RACE_CONDITION_RETRY_ATTEMPTS = int(os.getenv("RACE_CONDITION_RETRY_ATTEMPTS", "
 RACE_CONDITION_RETRY_DELAY = float(os.getenv("RACE_CONDITION_RETRY_DELAY", "0.1"))
 
 BOT_API_DOWNLOAD_LIMIT = 20 * 1024 * 1024
-SEARCH_SCAN_LIMIT = 50_000
 
 transcriber = Transcriber(
     api_key=get_option("TRANSCRIBE_API_KEY"),
@@ -247,8 +239,7 @@ async def init_db():
             "file_unique_id": "TEXT",
             "file_name": "TEXT",
             "transcript": "TEXT",
-            "edited_at": "TEXT",
-            "deleted_at": "TEXT",
+            "deleted_at": "TEXT",  # больше не заполняется: остался у старых записей, они сотрутся вместе с остальными
             "reply_info": "TEXT",
         })
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_messages_chat ON messages (user_id, message_id)")
@@ -268,10 +259,17 @@ async def init_db():
             "CREATE TABLE IF NOT EXISTS chats (owner_id BIGINT, chat_id BIGINT, profile TEXT, "
             "PRIMARY KEY (owner_id, chat_id))"
         )
-        cursor.execute(
-            "CREATE TABLE IF NOT EXISTS ai_access (owner_id BIGINT PRIMARY KEY, token_hash TEXT UNIQUE, last_used TEXT)"
-        )
+        add_missing_columns(cursor, "chats", {"last_seen": "TEXT"})
+        cursor.execute(q("UPDATE chats SET last_seen = ? WHERE last_seen IS NULL"), [utc_now()])
+        # В старых версиях автор пересланного сообщения лежал без шифра.
+        cursor.execute("SELECT id, forward_info FROM messages WHERE forward_info LIKE '{%'")
+        for row in cursor.fetchall():
+            cursor.execute(q("UPDATE messages SET forward_info = ? WHERE id = ?"), [encrypt_text(row["forward_info"]), row["id"]])
     await run_db(_init)
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
 def format_time(moment: datetime) -> str:
@@ -291,7 +289,6 @@ class MessageRecord(BaseModel):
     owner_id: Union[int, None] = None
     outgoing: int = 0
     transcript: Union[str, None] = None
-    edited_at: Union[str, None] = None
     deleted_at: Union[str, None] = None
     reply_info: Union[str, None] = None
 
@@ -311,7 +308,7 @@ class MessageRecord(BaseModel):
 
 class MessageStore:
     COLUMNS = tuple(MessageRecord.model_fields)
-    ENCRYPTED = {"message_text", "transcript", "file_name", "reply_info"}
+    ENCRYPTED = {"message_text", "transcript", "file_name", "reply_info", "forward_info"}
 
     @classmethod
     def _values(cls, fields: dict) -> list:
@@ -400,194 +397,47 @@ class MessageStore:
             cursor.execute(q("SELECT file_id FROM messages WHERE timestamp < ? AND file_id IS NOT NULL"), [cutoff_timestamp])
             file_ids = [row["file_id"] for row in cursor.fetchall()]
             cursor.execute(q("DELETE FROM messages WHERE timestamp < ?"), [cutoff_timestamp])
+            cursor.execute(q("DELETE FROM chats WHERE last_seen < ?"), [cutoff_timestamp])
             return file_ids
         for file_id in await run_db(_delete):
             remove_local(file_id)
 
+    @staticmethod
+    async def forget_owner(owner_id: int):
+        """Стирает всю переписку человека: сообщения, файлы и имена собеседников."""
+        def _forget(cursor):
+            cursor.execute(q("SELECT file_id FROM messages WHERE owner_id = ? AND file_id IS NOT NULL"), [owner_id])
+            file_ids = [row["file_id"] for row in cursor.fetchall()]
+            cursor.execute(q("DELETE FROM messages WHERE owner_id = ?"), [owner_id])
+            cursor.execute(q("DELETE FROM chats WHERE owner_id = ?"), [owner_id])
+            return file_ids
+        for file_id in await run_db(_forget):
+            remove_local(file_id)
 
-class ChatArchive:
-    """Чтение переписки для ИИ. Каждый запрос ограничен владельцем."""
+
+class ChatsDB:
+    """Кто писал владельцу: имена и юзернеймы, зашифрованные."""
 
     @staticmethod
     async def remember_chat(owner_id: int, chat: types.Chat):
         profile = json.dumps({"name": chat.full_name, "username": chat.username}, ensure_ascii=False)
         await run_db(lambda cursor: cursor.execute(
-            q("INSERT INTO chats (owner_id, chat_id, profile) VALUES (?, ?, ?) "
-              "ON CONFLICT (owner_id, chat_id) DO UPDATE SET profile = EXCLUDED.profile"),
-            [owner_id, chat.id, encrypt_text(profile)],
+            q("INSERT INTO chats (owner_id, chat_id, profile, last_seen) VALUES (?, ?, ?, ?) ON CONFLICT "
+              "(owner_id, chat_id) DO UPDATE SET profile = EXCLUDED.profile, last_seen = EXCLUDED.last_seen"),
+            [owner_id, chat.id, encrypt_text(profile), utc_now()],
         ))
 
     @staticmethod
-    def _profiles(cursor, owner_id: int) -> dict[int, dict]:
-        cursor.execute(q("SELECT chat_id, profile FROM chats WHERE owner_id = ?"), [owner_id])
-        profiles = {}
-        for row in cursor.fetchall():
-            try:
-                profiles[row["chat_id"]] = json.loads(decrypt_text(row["profile"]))
-            except ValueError:
-                pass
-        return profiles
-
-    @classmethod
-    async def get_profiles(cls, owner_id: int) -> dict[int, dict]:
-        """Все, кто писал владельцу: {id: {"name", "username"}}."""
-        return await run_db(lambda cursor: cls._profiles(cursor, owner_id))
-
-    @staticmethod
-    def _iso(timestamp: str) -> str:
-        return datetime.fromisoformat(timestamp).astimezone(timezone_local).isoformat(timespec="seconds")
-
-    @classmethod
-    def _message(cls, row, profiles: dict) -> dict:
-        record = MessageRecord.from_row(row)
-        name = profiles.get(record.user_id, {}).get("name") or str(record.user_id)
-        result = {
-            "message_id": record.message_id,
-            "time": cls._iso(record.timestamp),
-            "from": "me (chat owner)" if record.outgoing else name,
-            "type": record.media_type,
-            "text": record.message_text or "",
-        }
-        if record.transcript:
-            result["transcript"] = record.transcript
-        if record.file_name:
-            result["file_name"] = record.file_name
-        if record.forward_info:
-            result["forwarded_from"] = json.loads(record.forward_info).get("sender_name")
-        if record.edited_at:
-            result["edited_at"] = cls._iso(record.edited_at)
-        if record.deleted_at:
-            result["deleted_at"] = cls._iso(record.deleted_at)
-        return result
-
-    @classmethod
-    async def list_chats(cls, owner_id: int, query: str, limit: int) -> list[dict]:
-        def _list(cursor):
-            profiles = cls._profiles(cursor, owner_id)
-            cursor.execute(
-                q("SELECT user_id, COUNT(*) AS total, MAX(timestamp) AS last_time FROM messages "
-                  "WHERE owner_id = ? GROUP BY user_id ORDER BY MAX(timestamp) DESC"),
-                [owner_id],
-            )
-            chats, needle = [], normalize(query).lstrip("@")
-            for row in cursor.fetchall():
-                profile = profiles.get(row["user_id"], {})
-                name, username = profile.get("name") or "", profile.get("username") or ""
-                if needle and needle not in normalize(name) and needle not in normalize(username):
-                    continue
-                chats.append({
-                    "chat_id": row["user_id"], "name": name, "username": username,
-                    "messages": row["total"], "last_message_at": cls._iso(row["last_time"]),
-                })
-                if len(chats) == limit:
-                    break
-            return chats
-        return await run_db(_list)
-
-    @classmethod
-    async def get_history(
-        cls, owner_id: int, chat_id: int, limit: int, before_message_id: Union[int, None] = None,
-        since: Union[str, None] = None, until: Union[str, None] = None, only_deleted: bool = False,
-    ) -> list[dict]:
-        where, params = ["owner_id = ?", "user_id = ?"], [owner_id, chat_id]
-        for condition, value in (("message_id < ?", before_message_id), ("timestamp >= ?", since), ("timestamp < ?", until)):
-            if value is not None:
-                where.append(condition)
-                params.append(value)
-        if only_deleted:
-            where.append("deleted_at IS NOT NULL")
-
-        def _history(cursor):
-            profiles = cls._profiles(cursor, owner_id)
-            cursor.execute(
-                q(f"SELECT * FROM messages WHERE {' AND '.join(where)} ORDER BY message_id DESC LIMIT ?"),
-                [*params, limit],
-            )
-            return [cls._message(row, profiles) for row in reversed(cursor.fetchall())]
-        return await run_db(_history)
-
-    @classmethod
-    async def search(cls, owner_id: int, query: str, chat_id: Union[int, None], limit: int) -> dict:
-        """Тексты в базе зашифрованы, поэтому поиск расшифровывает их пачками, начиная с новых."""
-        needle = normalize(query)
-
-        def _search(cursor):
-            profiles = cls._profiles(cursor, owner_id)
-            matches, scanned, last_id = [], 0, None
-            while scanned < SEARCH_SCAN_LIMIT:
-                where, params = ["owner_id = ?"], [owner_id]
-                if chat_id is not None:
-                    where.append("user_id = ?")
-                    params.append(chat_id)
-                if last_id is not None:
-                    where.append("id < ?")
-                    params.append(last_id)
-                cursor.execute(q(f"SELECT * FROM messages WHERE {' AND '.join(where)} ORDER BY id DESC LIMIT 1000"), params)
-                rows = cursor.fetchall()
-                for row in rows:
-                    text = f"{decrypt_text(row['message_text']) or ''}\n{decrypt_text(row['transcript']) or ''}"
-                    if needle in normalize(text):
-                        matches.append({"chat_id": row["user_id"], **cls._message(row, profiles)})
-                        if len(matches) == limit:
-                            return {"matches": matches, "searched_whole_history": False}
-                scanned += len(rows)
-                if len(rows) < 1000:
-                    return {"matches": matches, "searched_whole_history": True}
-                last_id = rows[-1]["id"]
-            return {"matches": matches, "searched_whole_history": False}
-        return await run_db(_search)
-
-
-def normalize(text: str) -> str:
-    return text.casefold().replace("ё", "е").strip()
-
-
-class AIAccess:
-    """Токены MCP. В базе лежит только хэш, сам токен виден один раз при выпуске."""
-
-    @staticmethod
-    def _hash(token: str) -> str:
-        return hashlib.sha256(token.encode()).hexdigest()
-
-    @classmethod
-    async def issue(cls, owner_id: int) -> str:
-        token = secrets.token_urlsafe(32)
-        await run_db(lambda cursor: cursor.execute(
-            q("INSERT INTO ai_access (owner_id, token_hash, last_used) VALUES (?, ?, NULL) "
-              "ON CONFLICT (owner_id) DO UPDATE SET token_hash = EXCLUDED.token_hash, last_used = NULL"),
-            [owner_id, cls._hash(token)],
-        ))
-        return token
-
-    @staticmethod
-    async def get(owner_id: int) -> Union[dict, None]:
+    async def get_profiles(owner_id: int) -> dict[int, dict]:
+        """{id: {"name", "username"}}"""
         def _get(cursor):
-            cursor.execute(q("SELECT last_used FROM ai_access WHERE owner_id = ?"), [owner_id])
-            row = cursor.fetchone()
-            return dict(row) if row else None
+            cursor.execute(q("SELECT chat_id, profile FROM chats WHERE owner_id = ?"), [owner_id])
+            profiles = {}
+            for row in cursor.fetchall():
+                with contextlib.suppress(ValueError):  # ключ шифрования сменили, имени не узнать
+                    profiles[row["chat_id"]] = json.loads(decrypt_text(row["profile"]))
+            return profiles
         return await run_db(_get)
-
-    @classmethod
-    async def find_owner(cls, token: str) -> Union[int, None]:
-        def _find(cursor):
-            cursor.execute(q("SELECT owner_id, last_used FROM ai_access WHERE token_hash = ?"), [cls._hash(token)])
-            row = cursor.fetchone()
-            if not row or not is_allowed(row["owner_id"]):
-                return None
-            now = datetime.now(timezone.utc).isoformat(timespec="minutes")
-            if row["last_used"] != now:
-                cursor.execute(q("UPDATE ai_access SET last_used = ? WHERE owner_id = ?"), [now, row["owner_id"]])
-            return row["owner_id"]
-        return await run_db(_find)
-
-    @staticmethod
-    async def revoke(owner_id: int):
-        def _revoke(cursor):
-            cursor.execute(q("DELETE FROM ai_access WHERE owner_id = ?"), [owner_id])
-            cursor.execute(
-                q("DELETE FROM messages WHERE owner_id = ? AND (outgoing = 1 OR deleted_at IS NOT NULL)"), [owner_id]
-            )
-        await run_db(_revoke)
 
 
 class ConnectionsDB:
@@ -682,14 +532,12 @@ class AIChatDB:
     @staticmethod
     async def set_reading(owner_id: int, allowed: bool):
         await SystemStateDB.set_value(f"ai_read_{owner_id}", "1" if allowed else "")
-        if not allowed and not await AIAccess.get(owner_id):
+        if not allowed:
             await MessageStore.forget_outgoing(owner_id)
 
     @classmethod
     async def keeps_outgoing(cls, owner_id: int) -> bool:
         """Свои сообщения владельца целиком нужны только ИИ, без него храним лишь начало тех, на которые ответили."""
-        if await AIAccess.get(owner_id):
-            return True
         return await cls.is_enabled(owner_id) and await cls.may_read(owner_id)
 
     @staticmethod
@@ -787,8 +635,29 @@ async def with_retry(call: Callable[[], Awaitable[Any]], attempts: int = 3) -> A
             await asyncio.sleep(e.retry_after)
 
 
+# Через сколько секунд пробовать снова, когда связи с Telegram нет. Всего выходит почти час.
+OFFLINE_RETRY_SEC = (1, 5, 15, 60, 300, 900, 1800)
+
+
+def is_offline(error: Exception) -> bool:
+    """Дело в связи или в самом Telegram, а не в сообщении: значит, позже оно уйдёт."""
+    return isinstance(error, (TelegramNetworkError, TelegramServerError)) and not isinstance(error, TelegramEntityTooLarge)
+
+
+async def until_online(call: Callable[[], Awaitable[Any]]) -> Any:
+    """Повторяет запрос, пока нет связи. Только для уведомлений: пусть лучше придут дважды, чем потеряются."""
+    for delay in (*OFFLINE_RETRY_SEC, None):
+        try:
+            return await call()
+        except Exception as e:
+            if delay is None or not is_offline(e):
+                raise
+            logger.warning(f"Telegram is unavailable, next attempt in {delay}s: {type(e).__name__}")
+            await asyncio.sleep(delay)
+
+
 async def safe_send(bot: Bot, chat_id: int, text: str, **kwargs):
-    return await with_retry(lambda: bot.send_message(chat_id, text, **kwargs))
+    return await until_online(lambda: with_retry(lambda: bot.send_message(chat_id, text, **kwargs)))
 
 
 async def with_emoji(html: str, send: Callable[[str], Awaitable[Any]]) -> Any:
@@ -808,8 +677,23 @@ async def send_notice(bot: Bot, chat_id: int, html: str, **options) -> types.Mes
     return await with_emoji(html, lambda text: safe_send(bot, chat_id, text, parse_mode="html", **options))
 
 
+async def reply_notice(message: types.Message, html: str) -> types.Message:
+    return await with_emoji(html, lambda text: message.reply(text, parse_mode="html"))
+
+
 async def edit_notice(message: types.Message, html: str):
     await with_emoji(html, lambda text: message.edit_text(text, parse_mode="html"))
+
+
+async def change_notice(callback_query: types.CallbackQuery, html: str, keyboard: Union[types.InlineKeyboardMarkup, None] = None):
+    """Меняет сообщение, под которым нажали кнопку. Старое Telegram менять не даёт, тогда присылает новое."""
+    message = callback_query.message
+    if isinstance(message, types.Message):
+        with contextlib.suppress(TelegramBadRequest):
+            await until_online(lambda: with_emoji(
+                html, lambda text: message.edit_text(text, parse_mode="html", reply_markup=keyboard)))
+            return
+    await send_notice(callback_query.bot, message.chat.id, html, reply_markup=keyboard)
 
 
 async def send_html(bot: Bot, chat_id: int, parts: list[str]):
@@ -891,13 +775,15 @@ async def send_media(
     bot: Bot, chat_id: int, media_type: str, file_id: str, file_name: Union[str, None],
     parts: list[str], use_file_id: bool = True, transcribed: bool = False, spoiler: bool = False,
 ) -> bool:
-    """Отправляет медиа с описанием. Текст доходит, даже если файл недоступен."""
-    candidates: list[tuple[Any, dict]] = []
+    """Отправляет медиа с описанием. Текст доходит, даже если файл недоступен. Возвращает, ушёл ли сам файл."""
+    method = getattr(bot, SEND_METHODS[media_type])
+    look = {"has_spoiler": True} if spoiler and media_type in {"photo", "video"} else {}
+    variants: list[tuple[Any, Any, dict]] = []
     if os.path.exists(path := local_file(file_id)):
         file = types.FSInputFile(path, filename=file_name or DEFAULT_FILE_NAMES.get(media_type))
-        candidates.append((file, await video_details(path, media_type)))
+        variants.append((method, file, {**look, **await video_details(path, media_type)}))
     if use_file_id:
-        candidates.append((file_id, {}))
+        variants.append((method, file_id, look))
 
     keyboard = types.InlineKeyboardMarkup(inline_keyboard=[])
     if media_type in SPEECH_TYPES and transcriber.mode and not transcribed:
@@ -909,39 +795,52 @@ async def send_media(
     if not fits_caption:
         await send_html(bot, chat_id, parts)
 
-    method = getattr(bot, SEND_METHODS[media_type])
     caption = parts[0] if fits_caption else ""
     looks = [(caption, keyboard)]
     # Без Premium Telegram может отклонить кастомные эмодзи, тогда пробуем ещё раз с обычными.
     if (plain := (ui.with_plain_emoji(caption), ui.without_button_icons(keyboard))) != looks[0]:
         looks.append(plain)
-    for caption, keyboard in looks:
-        extra = {"caption": caption, "parse_mode": "html"} if caption else {}
-        if keyboard.inline_keyboard:
-            extra["reply_markup"] = keyboard
-        if spoiler and media_type in {"photo", "video"}:
-            extra["has_spoiler"] = True
-        for media, details in candidates:
-            try:
-                await with_retry(lambda: method(chat_id, media, **extra, **details))
-                return True
-            except Exception as e:
-                logger.error(f"Failed to send {media_type}: {e}")
+
+    async def send_any(options: list[tuple[Any, Any, dict]]) -> bool:
+        offline = None
+        for caption, keyboard in looks:
+            extra = {"caption": caption, "parse_mode": "html"} if caption else {}
+            if keyboard.inline_keyboard:
+                extra["reply_markup"] = keyboard
+            for send, media, details in options:
+                try:
+                    await with_retry(lambda: send(chat_id, media, **extra, **details))
+                    return True
+                except Exception as e:
+                    logger.error(f"Failed to send {media_type}: {e}")
+                    offline = e if is_offline(e) else offline
+        if offline:
+            raise offline
+        return False
+
+    if await until_online(lambda: send_any(variants)):
+        return True
+    # Голосовые и кружки человек мог запретить в настройках Telegram. Обычным файлом они дойдут.
+    if media_type != "document" and (path := await download_media(bot, file_id)):
+        file = types.FSInputFile(path, filename=file_name or DEFAULT_FILE_NAMES[media_type])
+        if await until_online(lambda: send_any([(bot.send_document, file, {"disable_content_type_detection": True})])):
+            return True
     if fits_caption:
         await send_html(bot, chat_id, parts)
     await send_notice(bot, chat_id, ui.problem("Сам файл получить не удалось."))
     return False
 
 
-async def send_event(bot: Bot, recipient_id: int, item: dict):
+async def send_event(bot: Bot, recipient_id: int, item: dict) -> bool:
+    """Возвращает False, если у события есть файл и он не ушёл."""
     parts = ui.render_event(item)
     if item["media_type"] in SEND_METHODS and item.get("file_id"):
-        await send_media(
+        return await send_media(
             bot, recipient_id, item["media_type"], item["file_id"], item.get("file_name"), parts,
             transcribed=bool(item.get("transcript")),
         )
-    else:
-        await send_html(bot, recipient_id, parts)
+    await send_html(bot, recipient_id, parts)
+    return True
 
 
 # --- Разбор сообщений ---------------------------------------------------
@@ -962,10 +861,36 @@ def extract_media(message: types.Message) -> dict:
     return {"media_type": "text", "file_id": None, "file_unique_id": None, "file_name": None}
 
 
+# Чем заменить сообщение, у которого нет ни текста, ни файла. Без этого в уведомлении было бы «без текста».
+CONTENT_NAMES = {
+    "story": "История", "gift": "Подарок", "unique_gift": "Подарок", "paid_media": "Платное медиа", "giveaway": "Розыгрыш",
+    "giveaway_winners": "Итоги розыгрыша", "widget": "Виджет", "ton_wallet_transfer": "Перевод TON",
+}
+
+
+def rich_text(value: Any) -> str:
+    """Текст сообщения со сложным оформлением: заголовками, списками, таблицами. value — его части из Telegram."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        # Куски одной строки идут подряд, а абзацы, пункты и ячейки с новой.
+        in_line = any(type(item).__name__.startswith(("str", "RichText")) for item in value)
+        return ("" if in_line else "\n").join(filter(None, map(rich_text, value)))
+    fields = ("summary", "text", "expression", "alternative_text", "cells", "items", "blocks", "caption", "credit")
+    text = "\n".join(filter(None, (rich_text(part) for name in fields if (part := getattr(value, name, None)))))
+    return f"{value.label} {text}" if getattr(value, "label", None) else text  # пункт списка: «1. текст»
+
+
 def extract_text(message: types.Message) -> str:
     text = message.text or message.caption
     if text:
         return text
+    if message.rich_message:
+        return rich_text(message.rich_message.blocks)
+    if message.checklist:
+        return f"[Список] {message.checklist.title}: " + "; ".join(task.text for task in message.checklist.tasks)
+    if message.game or message.invoice:
+        return f"[Игра] {message.game.title}" if message.game else f"[Счёт] {message.invoice.title}"
     if message.contact:
         name = " ".join(filter(None, (message.contact.first_name, message.contact.last_name)))
         return f"[Контакт] {name}, {message.contact.phone_number}"
@@ -977,7 +902,7 @@ def extract_text(message: types.Message) -> str:
         return f"[Опрос] {message.poll.question}: " + "; ".join(option.text for option in message.poll.options)
     if message.dice:
         return f"{message.dice.emoji} {message.dice.value}"
-    return ""
+    return next((f"[{name}]" for field, name in CONTENT_NAMES.items() if getattr(message, field)), "")
 
 
 REPLY_TEXT_LIMIT = 150  # сколько знаков показать от сообщения, на которое ответили
@@ -1040,6 +965,7 @@ async def download_media(bot: Bot, file_id: str) -> Union[str, None]:
 
 # Обновления, накопленные за время простоя, приходят пачкой и собираются в один отчёт.
 IS_BOOTING = True
+BOOT_SEC = 30
 MISSED_UPDATES_BUFFER: list[dict] = []
 PENDING_STARTUP_MEDIA: dict[int, list[dict]] = {}
 LAST_STARTUP_UPDATE_TIME = 0.0
@@ -1063,8 +989,12 @@ def make_event(kind: str, record: MessageRecord, chat: types.Chat, new_text: str
     }
 
 
+# Права включают по одному, и события приходят почти разом. Разбираем их по очереди, чтобы старое окно не осталось.
+_connection_locks: dict[int, asyncio.Lock] = {}
+
+
 async def delete_connect_window(bot: Bot, user_id: int):
-    """Убирает последнюю инструкцию «Как подключить», если она ещё висит в чате."""
+    """Убирает окно, которое больше не нужно: «Как подключить» или прошлое уведомление о подключении."""
     key = f"connect_window_{user_id}"
     try:
         message_id = await SystemStateDB.get_value(key)
@@ -1077,21 +1007,53 @@ async def delete_connect_window(bot: Bot, user_id: int):
 
 @router.business_connection()
 async def business_connection_handler(con: types.BusinessConnection, bot: Bot):
-    keyboard = None
-    if not is_allowed(con.user_chat_id):
-        text = "🔒 Это личный бот, он работает только со своим владельцем."
-    elif con.is_enabled:
-        await ConnectionsDB.add_or_update(con.id, con.user_chat_id)
-        await UserSettingsDB.get_settings(con.user_chat_id)
-        await delete_connect_window(bot, con.user_chat_id)
-        text, keyboard = ui.connected_screen()
+    async with _connection_locks.setdefault(con.user_chat_id, asyncio.Lock()):
+        await handle_connection(con, bot)
+
+
+async def handle_connection(con: types.BusinessConnection, bot: Bot):
+    user_id, keyboard = con.user_chat_id, None
+    if not is_allowed(user_id):
+        text = f"{ui.PROTECTED} Это личный бот, он работает только со своим владельцем."
     else:
-        await ConnectionsDB.delete(con.id)
-        text = "⚪️ <b>Бот отключён от вашего аккаунта</b>\n\nНовых уведомлений не будет."
+        await delete_connect_window(bot, user_id)
+        if con.is_enabled:
+            await ConnectionsDB.add_or_update(con.id, user_id)
+            await UserSettingsDB.get_settings(user_id)
+            missing = [right for right in ui.RIGHTS if not getattr(con.rights, right, None)]
+            text, keyboard = ui.connected_screen(missing)
+        else:
+            await ConnectionsDB.delete(con.id)
+            text, keyboard = ui.disconnected_screen(CLEANUP_DAYS)
     try:
-        await safe_send(bot, con.user_chat_id, text, parse_mode="html", reply_markup=keyboard)
+        sent = await send_notice(bot, user_id, text, reply_markup=keyboard)
+        if is_allowed(user_id):
+            await SystemStateDB.set_value(f"connect_window_{user_id}", str(sent.message_id))
     except Exception as e:
         logger.warning(f"Failed to send connection notification: {e}")
+
+
+@router.callback_query(F.data.in_({"forget_ask", "forget_yes", "forget_no"}))
+async def forget_callback(callback_query: types.CallbackQuery, bot: Bot):
+    """Стирает переписку по просьбе человека. Сначала переспрашивает: вернуть её нельзя."""
+    user_id = callback_query.from_user.id
+    await callback_query.answer()
+    if callback_query.data == "forget_yes":
+        await MessageStore.forget_owner(user_id)
+        PENDING_STARTUP_MEDIA.pop(user_id, None)
+        text, keyboard = f"{ui.TRASH} <b>Переписка стёрта</b>", None
+    elif callback_query.data == "forget_ask":
+        text, keyboard = ui.forget_screen()
+    else:
+        text, keyboard = ui.disconnected_screen(CLEANUP_DAYS)
+    await change_notice(callback_query, text, keyboard)
+
+
+async def lacks_right(bot: Bot, connection_id: str, right: str) -> bool:
+    """Правда ли, что владелец не дал боту это право. Если узнать не вышло, False: зря не обвиняем."""
+    with contextlib.suppress(Exception):
+        return not getattr((await bot.get_business_connection(connection_id)).rights, right, None)
+    return False
 
 
 async def remove_dot(message: types.Message, owner_id: int):
@@ -1112,13 +1074,8 @@ async def remove_dot(message: types.Message, owner_id: int):
     except Exception as e:
         logger.error(f"Failed to delete reply message: {e}")
     text = "Убрать точку из чата не вышло, удалите её сами."
-    with contextlib.suppress(Exception):
-        rights = (await bot.get_business_connection(connection_id)).rights
-        if not rights or not rights.can_delete_all_messages:
-            text = (
-                "Точка осталась в чате: у бота нет права удалять сообщения. "
-                "Включите его в Telegram: Изменить профиль → Автоматизация чатов."
-            )
+    if await lacks_right(bot, connection_id, "can_delete_all_messages"):
+        text = f"Точка осталась в чате: у бота нет права удалять сообщения. {ui.how_to_allow('can_delete_all_messages')}"
     await send_notice(bot, owner_id, ui.problem(text))
 
 
@@ -1136,10 +1093,8 @@ async def save_protected_media(message: types.Message, owner_id: int):
         if replied.caption and replied.caption.strip():
             blocks = ui.quote_blocks(replied.caption)
             parts = [f"{text}\n\n{blocks[0]}"] + blocks[1:]
-        try:
-            await send_media(
-                bot, owner_id, media["media_type"], media["file_id"], media["file_name"], parts, use_file_id=False, spoiler=True)
-        finally:
+        if await send_media(
+            bot, owner_id, media["media_type"], media["file_id"], media["file_name"], parts, use_file_id=False, spoiler=True):
             remove_local(media["file_id"])
     else:
         await send_notice(bot, owner_id, ui.problem("Не получилось сохранить медиа: Telegram не отдал файл."))
@@ -1163,7 +1118,7 @@ async def send_protected_copy(source: types.Message, owner_id: int, chat_id: int
     connection = await enabled_connection(bot, owner_id)
     if not connection.rights or not connection.rights.can_reply:
         raise ProtectError(
-            "Боту не хватает права отвечать на сообщения. Включите его в Telegram: Изменить профиль → Автоматизация чатов."
+            f"Боту не хватает права отвечать на сообщения. {ui.how_to_allow('can_reply')}"
         )
     extra: dict[str, Any] = {"business_connection_id": connection.id, "protect_content": True}
     if is_media:
@@ -1189,7 +1144,7 @@ async def send_protected_copy(source: types.Message, owner_id: int, chat_id: int
 
 async def find_protect_target(owner_id: int, target: re.Match) -> tuple[int, dict]:
     """Кому писать: id и профиль. По тегу находятся только те, кто уже писал владельцу."""
-    profiles = await ChatArchive.get_profiles(owner_id)
+    profiles = await ChatsDB.get_profiles(owner_id)
     if target["id"]:
         return int(target["id"]), profiles.get(int(target["id"]), {})
     found = [chat_id for chat_id, profile in profiles.items()
@@ -1298,7 +1253,7 @@ async def protect_dialog_message(message: types.Message, bot: Bot, dialog: Prote
     # Забываем сразу: следующее сообщение боту уже не для этого человека.
     if not _protect_dialogs.pop(owner_id, None):
         return
-    profile = (await ChatArchive.get_profiles(owner_id)).get(dialog.chat_id, {})
+    profile = (await ChatsDB.get_profiles(owner_id)).get(dialog.chat_id, {})
     done = await send_protected_to(owner_id, message, dialog.chat_id, profile)
     # Если отправить не вышло, причину и само сообщение оставляем: его, возможно, захотят отправить ещё раз.
     await delete_messages(bot, owner_id, dialog.extra_messages + ([message.message_id] if done else []))
@@ -1364,8 +1319,8 @@ AI_SOURCES = 3
 AI_CODE_LINE = re.compile(
     r"^\s*(?:(?:async )?def \w+\(|class \w+[(:{]|import [\w.{*]|from [\w.]+ import |(?:const|let|var) \w+\s*=|function\b.*\("
     r"|#include|#!/|using \w+;|public |(?:if|for|while) ?\(.*\)|return\b.*;|print\(|console\.|</?[a-z][\w-]*[^<]*>"
-    r"|SELECT .+ FROM |INSERT INTO |CREATE TABLE |(?:sudo|pip3?|npm|npx|git|docker|curl) \S+|\w[\w.\[\]'\"]* ?[+-]?= ?\S+.*[;)\]}]$"
-    r"|(?:for|while|if|elif|with) .+:$|.*[(=].*[;{]$|[)}\]]+;?$)", re.M)
+    r"|SELECT .+ FROM |INSERT INTO |CREATE TABLE |(?:sudo|pip3?|npm|npx|git|docker|curl) \S+|[A-Za-z_$][\w.\[\]'\"]* ?[+-]?= ?\S+.*[;)\]}]$"
+    r"|(?:for|while|if|elif|with) .+:$|.*[A-Za-z_$][\w$\]]*(?:\(| ?[+*/-]?= ?).*[;{]$|[)}\]]+;?$)", re.M)
 
 
 async def ai_history(message: types.Message, owner_id: int) -> list[dict]:
@@ -1489,12 +1444,30 @@ async def send_ai_answer(
         text=text, reply_parameters=reply, **options)))
 
 
+async def remove_private_command(message: types.Message) -> str:
+    """Убирает «.ai мне» из чата: собеседник не должен видеть вопрос, даже если ИИ на него не ответит. Возвращает, что не вышло."""
+    if not message.text:
+        return "Сообщение с командой осталось в чате, собеседник его видит."  # вместе с ним пропало бы и фото
+    bot, connection_id = message.bot, message.business_connection_id
+    try:
+        await with_retry(lambda: bot.delete_business_messages(
+            business_connection_id=connection_id, message_ids=[message.message_id]))
+        return ""
+    except Exception as e:
+        logger.error(f"Failed to delete AI command: {e}")
+    note = "Убрать команду из чата не вышло, удалите её сами."
+    if await lacks_right(bot, connection_id, "can_delete_all_messages"):
+        note += f" У бота нет права удалять сообщения. {ui.how_to_allow('can_delete_all_messages')}"
+    return note
+
+
 async def answer_with_ai(message: types.Message, owner_id: int, prefix: str):
     bot, chat = message.bot, message.chat
     question = (message.text or message.caption)[len(prefix):]
     private = AI_PRIVATE.match(question)
     question = question[private.end():].strip() if private else question.strip()
-    title, note, left = ui.person(chat.full_name, chat.username, None), "", 0
+    title, left, problem = ui.person(chat.full_name, chat.username, None), 0, None
+    note = await remove_private_command(message) if private else ""
     try:
         if not await AIChatDB.is_enabled(owner_id):
             raise AIError("Команда .ai выключена. Включить её можно в меню.", "ai")
@@ -1514,14 +1487,6 @@ async def answer_with_ai(message: types.Message, owner_id: int, prefix: str):
             raise AIError("Ещё думаю над прошлым вопросом. Подождите немного.")
         _ai_busy.add(owner_id)
         try:
-            if private:
-                # Собеседник не должен видеть вопрос, поэтому убираем его до запроса, а не после.
-                try:
-                    await with_retry(lambda: bot.delete_business_messages(
-                        business_connection_id=message.business_connection_id, message_ids=[message.message_id]))
-                except Exception as e:
-                    logger.error(f"Failed to delete AI command: {e}")
-                    note = "Убрать команду из чата не вышло, удалите её сами."
             material = {}
             if reads_chat:
                 material["переписка за сутки"] = await ai_history(message, owner_id)
@@ -1558,21 +1523,28 @@ async def answer_with_ai(message: types.Message, owner_id: int, prefix: str):
         finally:
             _ai_busy.discard(owner_id)
     except AIError as e:
-        text, keyboard = ui.ai_problem(title, question, " ".join(filter(None, (str(e), note))), e.screen)
+        problem = e
+    except Exception:
+        logger.exception("AI answer failed")
+        problem = AIError("Ответить не вышло: в боте что-то сломалось. Попробуйте ещё раз.")
+    if problem:
+        text, keyboard = ui.ai_problem(title, question, " ".join(filter(None, (str(problem), note))), problem.screen)
         await send_notice(bot, owner_id, text, reply_markup=keyboard)
         return
 
-    answered = False
+    answered, keyboard = False, None
     if not private:
         try:
             copy = await send_ai_answer(message, await thinking, answer, sources)
         except Exception as e:
             logger.error(f"Failed to send AI answer to the chat: {e}")
-            note = (
-                "Telegram не дал ответить в этом чате. Обычно так бывает, если собеседник не писал вам последние 24 часа."
-                if "BUSINESS_PEER" in str(e) else
-                "Ответить в чате не вышло. Проверьте, что у бота есть право отвечать на сообщения."
-            )
+            if await lacks_right(bot, message.business_connection_id, "can_reply"):
+                note = f"У бота нет права отвечать в чатах. {ui.how_to_allow('can_reply')}"
+                keyboard = types.InlineKeyboardMarkup(inline_keyboard=[[ui.rights_button()]])
+            elif "BUSINESS_PEER_USAGE_MISSING" in str(e):
+                note = "Telegram не дал ответить в этом чате: собеседник не писал вам последние 24 часа."
+            else:
+                note = "Telegram не дал ответить в этом чате. Попробуйте ещё раз."
         else:
             answered = True
             if await AIChatDB.keeps_outgoing(owner_id):
@@ -1580,7 +1552,8 @@ async def answer_with_ai(message: types.Message, owner_id: int, prefix: str):
                 await MessageStore.add(make_record(copy, owner_id, outgoing=True))
     if not answered:
         for part in ui.ai_answer(title, question, answer, note, sources):
-            await send_notice(bot, owner_id, part, disable_web_page_preview=True)
+            await send_notice(bot, owner_id, part, disable_web_page_preview=True, reply_markup=keyboard)
+            keyboard = None  # кнопка нужна одна, под причиной в первом сообщении
     if 0 < left <= ui.AI_TRIAL_WARN:
         await send_notice(bot, owner_id, ui.trial_notice(left))
 
@@ -1662,7 +1635,7 @@ async def business_message(message: types.Message, bot: Bot):
 
     record = make_record(message, owner_id, outgoing)
     await MessageStore.add(record)
-    await ChatArchive.remember_chat(owner_id, message.chat)
+    await ChatsDB.remember_chat(owner_id, message.chat)
     if record.file_id and not outgoing and record.media_type != "sticker":
         spawn(fetch_incoming_media(bot, owner_id, record, message.chat))
     if not outgoing and (url := find_url(message)):
@@ -1692,22 +1665,18 @@ async def edited_business_message(message: types.Message, bot: Bot):
     if new_text == (record.message_text or "") and not media_changed:
         return
 
-    changes = {"message_text": new_text, "edited_at": datetime.now(timezone.utc).isoformat()}
-    if media_changed:
-        changes.update(new_media, transcript=None)
-    try:
-        if not outgoing:
-            event = make_event("edit", record, message.chat, new_text)
-            if IS_BOOTING:
-                MISSED_UPDATES_BUFFER.append({**event, "recipient_id": owner_id})
-            else:
-                await send_event(bot, owner_id, event)
-                if media_changed:
-                    remove_local(record.file_id)
-    finally:
-        await MessageStore.update(record, **changes)
-    if media_changed and not outgoing and new_media["file_id"]:
+    changes = {"message_text": new_text, **({**new_media, "transcript": None} if media_changed else {})}
+    # Сначала запоминаем новый текст: уведомление может ждать связи, а за это время сообщение поправят ещё раз.
+    await MessageStore.update(record, **changes)
+    if outgoing:
+        return
+    if media_changed and new_media["file_id"]:
         spawn(download_media(bot, new_media["file_id"]))
+    event = make_event("edit", record, message.chat, new_text)
+    if IS_BOOTING:
+        MISSED_UPDATES_BUFFER.append({**event, "recipient_id": owner_id})
+    elif await send_event(bot, owner_id, event) and media_changed:
+        remove_local(record.file_id)
 
 
 @router.deleted_business_messages()
@@ -1717,14 +1686,6 @@ async def deleted_business_messages(event: types.BusinessMessagesDeleted, bot: B
         return
     found = await MessageStore.wait_for(owner_id, event.chat.id, event.message_ids)
     records = [found[i] for i in sorted(found) if not found[i].deleted_at]
-    keep_for_ai = await AIAccess.get(owner_id) is not None
-
-    async def finish(record: MessageRecord):
-        if keep_for_ai and record.owner_id:
-            await MessageStore.update(record, deleted_at=datetime.now(timezone.utc).isoformat())
-        else:
-            await MessageStore.delete(record)
-
     # Тексты, удалённые разом, приходят одним уведомлением, медиа — по одному.
     texts = [r for r in records if not r.outgoing and r.media_type == "text"]
     groups = [texts] if texts else []
@@ -1739,21 +1700,21 @@ async def deleted_business_messages(event: types.BusinessMessagesDeleted, bot: B
             else:
                 if len(items) > 1:
                     await send_html(bot, owner_id, ui.render_deleted_group(items))
-                else:
-                    await send_event(bot, owner_id, items[0])
-                for record in group:
-                    remove_local(record.file_id)
+                elif await send_event(bot, owner_id, items[0]):
+                    remove_local(group[0].file_id)
             for record in group:
-                await finish(record)
+                await MessageStore.delete(record)
         except Exception as e:
             logger.error(f"Error processing deleted messages: {e}")
 
 
 async def process_startup_digest(bot: Bot):
     global IS_BOOTING
-    # Ждём минимум 3 секунды, а потом тишины в 2 секунды.
+    # Ждём минимум 3 секунды, а потом тишины в 2 секунды. Если людей много, тишины не будет, поэтому не дольше BOOT_SEC.
+    now = asyncio.get_running_loop().time
+    deadline = now() + BOOT_SEC
     await asyncio.sleep(3)
-    while asyncio.get_running_loop().time() - LAST_STARTUP_UPDATE_TIME < 2.0:
+    while now() - LAST_STARTUP_UPDATE_TIME < 2.0 and now() < deadline:
         await asyncio.sleep(0.5)
     IS_BOOTING = False
     missed = MISSED_UPDATES_BUFFER.copy()
@@ -1791,18 +1752,22 @@ async def startup_media_callback(callback_query: types.CallbackQuery, bot: Bot):
     user_id = callback_query.from_user.id
     media_items = PENDING_STARTUP_MEDIA.pop(user_id, [])
     if not media_items:
-        await callback_query.message.edit_text("Эти файлы уже отправлены или больше не доступны.")
+        await change_notice(callback_query, "Эти файлы уже отправлены или больше не доступны.")
         return
     if callback_query.data == "startup_media_yes":
-        await edit_notice(callback_query.message, f"{ui.FILES} Отправляю файлы: {len(media_items)}…")
+        await change_notice(callback_query, f"{ui.FILES} Отправляю файлы: {len(media_items)}…")
+        sent = 0
         for item in media_items:
             try:
-                await send_event(bot, user_id, item)
+                if await send_event(bot, user_id, item):
+                    sent += 1
+                    remove_local(item["file_id"])
             except Exception as e:
                 logger.error(f"Failed to send startup media: {e}")
-        await edit_notice(callback_query.message, f"{ui.FILES} Готово, файлов: {len(media_items)}.")
-    else:
-        await callback_query.message.edit_text("Хорошо, файлы удалены.")
+        total = "" if sent == len(media_items) else f" из {len(media_items)}"
+        await change_notice(callback_query, f"{ui.FILES} Готово, файлов: {sent}{total}.")
+        return
+    await change_notice(callback_query, "Хорошо, файлы удалены.")
     for item in media_items:
         remove_local(item["file_id"])
 
@@ -1836,14 +1801,6 @@ async def show_with_emoji(
         with contextlib.suppress(TelegramBadRequest):
             await edit_screen(sent, plain, plain_keyboard)
     return sent
-
-
-async def show_screen(callback_query: types.CallbackQuery, screen: tuple[str, types.InlineKeyboardMarkup]):
-    try:
-        await show_with_emoji(screen, lambda text, keyboard: edit_screen(callback_query.message, text, keyboard))
-    except TelegramBadRequest as e:
-        if "not modified" not in str(e):
-            raise
 
 
 # Имя картинки или GIF раздела в папке assets. Пока файла нет, раздел показывает START_PICTURE, как и главный экран.
@@ -1949,9 +1906,8 @@ async def start_command(message: types.Message, bot: Bot):
 
 
 @router.message(Command("settings", "ai", "help"))
-async def screen_command(message: types.Message, bot: Bot):
-    name = message.text.split()[0].lstrip("/").split("@")[0]
-    await open_screen(message, name, message.from_user.id, bot)
+async def screen_command(message: types.Message, bot: Bot, command: CommandObject):
+    await open_screen(message, command.command, message.from_user.id, bot)
 
 
 # Кнопки старой клавиатуры, которая могла остаться у пользователей.
@@ -1965,7 +1921,7 @@ LEGACY_BUTTONS = {
 @router.message(F.text.in_(LEGACY_BUTTONS))
 async def legacy_button_handler(message: types.Message, bot: Bot):
     # Убираем клавиатуру старых версий: её можно снять только отдельным сообщением.
-    cleaner = await message.answer("👁", reply_markup=types.ReplyKeyboardRemove())
+    cleaner = await message.answer("Обновляю меню…", reply_markup=types.ReplyKeyboardRemove())
     await open_screen(message, LEGACY_BUTTONS[message.text], message.from_user.id, bot)
     with contextlib.suppress(Exception):
         await cleaner.delete()
@@ -2030,7 +1986,17 @@ async def toggle_callback(callback_query: types.CallbackQuery, bot: Bot):
     settings = await UserSettingsDB.toggle(user_id, key)
     await callback_query.answer("Включено" if settings[key] == 1 else "Выключено")
     screen = "media" if key in {item[0] for item in ui.MEDIA_SETTINGS} else "settings"
-    await show_screen(callback_query, await get_screen(screen, user_id, bot))
+    message = callback_query.message
+    if isinstance(message, types.InaccessibleMessage):
+        await open_screen(message, screen, user_id, bot)
+        return
+    # Меняем только подпись, чтобы GIF не начиналась заново.
+    try:
+        await show_with_emoji(
+            await get_screen(screen, user_id, bot), lambda text, keyboard: edit_screen(message, text, keyboard))
+    except TelegramBadRequest as e:
+        if "not modified" not in str(e):
+            raise
 
 
 @router.callback_query(F.data.in_({"aichat_on", "aichat_off"}))
@@ -2071,10 +2037,10 @@ async def ai_key_message(message: types.Message):
         await send_notice(message.bot, message.chat.id, ui.problem(f"{e} {note}"))
         return
     await AIKeyDB.save(user_id, key)
-    text = f"✅ Ключ {client.provider.name} подошёл, лимита больше нет. {note}"
+    text = f"Ключ {client.provider.name} подошёл, лимита больше нет. {note}"
     if await AIChatDB.may_read(user_id):
         text += f" Чтение включено, поэтому переписка теперь уходит в {client.provider.name}."
-    await message.answer(text, reply_markup=ui.ai_menu_button())
+    await send_notice(message.bot, message.chat.id, ui.key_accepted(text), reply_markup=ui.ai_menu_button())
 
 
 @router.callback_query(F.data == "aikey_delete")
@@ -2091,89 +2057,17 @@ async def ai_key_delete_callback(callback_query: types.CallbackQuery, bot: Bot):
     await switch_screen(callback_query.message, "aikey", user_id, bot)
 
 
-# Доступ для ИИ через MCP. Из меню убран, кнопки остались в старых сообщениях.
-@router.callback_query(F.data == "ai_enable")
-async def ai_enable_callback(callback_query: types.CallbackQuery):
-    token = await AIAccess.issue(callback_query.from_user.id)
-    await callback_query.answer()
-    await show_screen(callback_query, ui.ai_link_screen(f"{PUBLIC_URL}/mcp/{token}"))
-
-
-@router.callback_query(F.data == "ai_disable")
-async def ai_disable_callback(callback_query: types.CallbackQuery, bot: Bot):
-    await AIAccess.revoke(callback_query.from_user.id)
-    await callback_query.answer("Доступ отключён, ссылка больше не работает")
-    await switch_screen(callback_query.message, "ai", callback_query.from_user.id, bot)
-
-
-# --- ВРЕМЕННО: /demo присылает все уведомления с выдуманными данными, чтобы подобрать дизайн.
-# Удалить вместе с assets/demo.ogg и test_demo.
-
-@router.message(Command("demo"), F.from_user.id == USER_ID)
-async def demo_command(message: types.Message, bot: Bot):
-    os.makedirs(DOWNLOADS_DIR, exist_ok=True)
-    for name, source in (("demo_photo", "start.png"), ("demo_voice", "demo.ogg"), ("demo_digest", "start.png")):
-        shutil.copyfile(os.path.join(ASSETS_DIR, source), local_file(name))
-    owner_id, chat = message.chat.id, message.chat
-    now = format_time(datetime.now(timezone.utc))
-
-    def event(kind: str = "delete", media_type: str = "text", text: str = "", **fields) -> dict:
-        return {
-            "type": kind, "user_fullname": chat.full_name, "username": chat.username, "user_id": chat.id, "timestamp": now,
-            "media_type": media_type, "old_text": text, "recipient_id": owner_id, **fields,
-        }
-
-    # Приветствие видят только те, кто ещё не подключил бота, поэтому владельцу его больше негде посмотреть.
-    await open_screen(message, "welcome", owner_id, bot)
-    forward = json.dumps({"sender_name": "Новости (канал)", "sender_id": -1001234567890})
-    long_text = "Длинное сообщение сворачивается, и его можно раскрыть по нажатию. " * 8
-    # Удаление: одно сообщение, ответ, длинное, пересланное, несколько сразу, фото, голосовое без расшифровки и с ней.
-    reply = json.dumps({"to_owner": True, "media_type": "text", "text": "Во сколько встречаемся?"})
-    await send_event(bot, owner_id, event(text="Завтра в семь у метро"))
-    await send_event(bot, owner_id, event(text="Давай в восемь", reply_info=reply))
-    await send_event(bot, owner_id, event(text=long_text.strip()))
-    await send_event(bot, owner_id, event(text="Завтра обещают снег", forward_info=forward))
-    await send_html(bot, owner_id, ui.render_deleted_group([
-        event(text="Ты где?"), event(text="Я уже на месте"), event(text="Ладно, жду")]))
-    await send_event(bot, owner_id, event(media_type="photo", text="Подпись к фото", file_id="demo_photo"))
-    await send_event(bot, owner_id, event(media_type="voice", file_id="demo_voice"))
-    await send_event(bot, owner_id, event(media_type="voice", file_id="demo_voice", transcript="Привет, перезвони, как освободишься"))
-    # Правка: поменяли слово, переписали целиком, заменили фото.
-    await send_event(bot, owner_id, event("edit", text="Завтра в семь у метро", new_text="Завтра в восемь у метро"))
-    await send_event(bot, owner_id, event("edit", text="Да, приду", new_text="Извини, сегодня никак не получится"))
-    await send_event(bot, owner_id, event("edit", "photo", "Старая подпись", new_text="Новая подпись", file_id="demo_photo"))
-    # Расшифровка входящего голосового, сохранённое одноразовое фото, отказ в защите.
-    await send_html(bot, owner_id, ui.render_incoming_transcript(
-        "Привет, перезвони, как освободишься", "voice", ui.person(chat.full_name, chat.username, chat.id), now))
-    photo = types.PhotoSize(file_id="demo_photo", file_unique_id="demo", width=1280, height=720)
-    replied = message.model_copy(update={"text": None, "caption": "Подпись к фото", "photo": [photo]})
-    await save_protected_media(message.model_copy(update={"reply_to_message": replied}).as_(bot), owner_id)
-    # Пустое сообщение бот откажется отправлять, так что никому ничего не уйдёт.
-    await send_protected_to(
-        owner_id, message.model_copy(update={"text": None}).as_(bot), chat.id, {"name": chat.full_name, "username": chat.username})
-    remove_local("demo_voice")
-    # Сводка после перерыва приходит последней, через три секунды. Кнопки под ней рабочие.
-    MISSED_UPDATES_BUFFER.extend([
-        event(text="Удалили, пока бот был выключен"),
-        event("edit", text="Встреча в пять", new_text="Встреча в шесть"),
-        event(media_type="photo", file_id="demo_digest"),
-    ])
-    await process_startup_digest(bot)
-
-# --- Конец временного.
-
-
 @router.message(Command("broadcast", "sendall"), F.from_user.id == USER_ID)
 async def broadcast_command(message: types.Message, bot: Bot):
     reply = message.reply_to_message
     args = (message.text or message.caption).split(maxsplit=1)
     if not reply and len(args) < 2:
-        await message.answer(
-            "📢 <b>Рассылка</b>\n\n"
+        await send_notice(
+            bot, message.chat.id,
+            f"{ui.BROADCAST} <b>Рассылка</b>\n\n"
             "Напишите <code>/broadcast текст</code> или ответьте командой <code>/broadcast</code> "
             "на любое сообщение, чтобы разослать его копию.\n\n"
             "Получат те, у кого включены «Новости бота».",
-            parse_mode="html",
         )
         return
 
@@ -2193,9 +2087,8 @@ async def broadcast_command(message: types.Message, bot: Bot):
         except Exception as e:
             logger.warning(f"Failed to send broadcast to {uid}: {e}")
         await asyncio.sleep(0.05)
-    await status.edit_text(
-        f"📢 <b>Рассылка завершена</b>\n\nДоставлено: {sent}\nНе доставлено: {len(user_ids) - sent}", parse_mode="html"
-    )
+    await edit_notice(
+        status, f"{ui.BROADCAST_DONE} <b>Рассылка завершена</b>\n\nДоставлено: {sent}\nНе доставлено: {len(user_ids) - sent}")
 
 
 # --- Расшифровка и видео по ссылке --------------------------------------
@@ -2233,10 +2126,11 @@ async def speech_handler(message: types.Message, bot: Bot):
 
 @router.callback_query(F.data == "transcribe")
 async def transcribe_callback(callback_query: types.CallbackQuery, bot: Bot):
-    await callback_query.answer()
     message = callback_query.message
     if not isinstance(message, types.Message):
+        await callback_query.answer("Сообщение слишком старое. Перешлите его боту, и он расшифрует", show_alert=True)
         return
+    await callback_query.answer()
     # Кнопку убираем сразу, чтобы двойное нажатие не запустило расшифровку дважды.
     with contextlib.suppress(TelegramBadRequest):
         await message.edit_reply_markup(reply_markup=None)
@@ -2277,21 +2171,19 @@ video_users: set[int] = set()
 async def video_link_handler(message: types.Message, bot: Bot, url: str):
     user_id = message.from_user.id
     if user_id in video_users:
-        await message.reply("⏳ Ещё скачиваю предыдущее видео. Пришлите эту ссылку, когда оно придёт.")
+        await reply_notice(message, f"{ui.VIDEO} Ещё скачиваю предыдущее видео. Пришлите эту ссылку, когда оно придёт.")
         return
     video_users.add(user_id)
     try:
-        status = await message.reply("🎬 Скачиваю видео…")
+        status = await reply_notice(message, f"{ui.VIDEO} Скачиваю видео…")
         try:
             async with video_slots:
                 with tempfile.TemporaryDirectory() as folder:
                     video = await downloader.download(url, folder)
-                    await status.edit_text("🎬 Отправляю…")
-                    await send_downloaded_video(
-                        bot, message.chat.id, video, f"🎬 {escape(video.title[:900])}",
-                        reply_parameters=types.ReplyParameters(
-                            message_id=message.message_id, allow_sending_without_reply=True),
-                    )
+                    await edit_notice(status, f"{ui.VIDEO} Отправляю…")
+                    reply = types.ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True)
+                    await with_emoji(f"{ui.VIDEO} {escape(video.title[:900])}", lambda caption: send_downloaded_video(
+                        bot, message.chat.id, video, caption, reply_parameters=reply))
         except downloader.DownloadError as e:
             await edit_notice(status, ui.problem(str(e)))
         except Exception as e:
@@ -2307,6 +2199,12 @@ async def video_link_handler(message: types.Message, bot: Bot, url: str):
 @router.message(F.text)
 async def unknown_message_handler(message: types.Message):
     await message.answer("Пришлите ссылку на видео или голосовое для расшифровки. Меню — /start")
+
+
+@router.callback_query()
+async def old_button_handler(callback_query: types.CallbackQuery):
+    """Кнопки из старых сообщений, для которых в боте больше ничего нет."""
+    await callback_query.answer("Эта кнопка больше не работает. Меню открывает /start")
 
 
 # --- Фоновые задачи -----------------------------------------------------
@@ -2385,8 +2283,6 @@ async def notify_startup(bot: Bot, last_active: Union[str, None]):
 
 async def self_ping():
     """Не даёт бесплатному серверу Render заснуть."""
-    import aiohttp
-
     external_url = os.environ.get("RENDER_EXTERNAL_URL")
     while external_url:
         await asyncio.sleep(SELF_PING_INTERVAL_SEC)
@@ -2400,32 +2296,27 @@ async def self_ping():
 
 # --- Запуск -------------------------------------------------------------
 
-web_server: Union[uvicorn.Server, None] = None
-web_task: Union[asyncio.Task, None] = None
+web_runner: Union[web.AppRunner, None] = None
 
 
 async def start_web_server():
-    global web_server, web_task
-    # Журнал запросов выключен: в адресе MCP находится секретный токен.
-    web_server = uvicorn.Server(uvicorn.Config(
-        build_app(ChatArchive, timezone_local, AIAccess.find_owner),
-        host=HOST, port=PORT, access_log=False, log_config=None, log_level="warning",
-        timeout_graceful_shutdown=5,
-    ))
-    web_server.capture_signals = contextlib.nullcontext  # сигналы обрабатывает aiogram
-    web_task = asyncio.create_task(web_server.serve())
-    while not web_server.started:
-        if web_task.done():
-            await web_task
-            raise RuntimeError("Web server failed to start")
-        await asyncio.sleep(0.05)
+    """Страница, по которой хостинг видит, что бот жив, а self_ping не даёт ему заснуть."""
+    global web_runner
+
+    async def alive(_request):
+        return web.Response(text="Bot is running!")
+
+    app = web.Application()
+    app.router.add_get("/", alive)
+    web_runner = web.AppRunner(app, access_log=None, shutdown_timeout=5)
+    await web_runner.setup()
+    await web.TCPSite(web_runner, HOST, PORT).start()
     logger.info(f"Web server started on port {PORT}")
 
 
 async def stop_web_server():
-    if web_server and web_task:
-        web_server.should_exit = True
-        await web_task
+    if web_runner:
+        await web_runner.cleanup()
 
 
 async def on_startup(bot: Bot):
@@ -2480,8 +2371,11 @@ class AccessMiddleware(BaseMiddleware):
         if not event.from_user or not chat or chat.type != "private":
             return None
         if not is_allowed(event.from_user.id):
-            text = "🔒 Это личный бот, он отвечает только своему владельцу."
-            await event.answer(text)
+            text = "Это личный бот, он отвечает только своему владельцу."
+            if isinstance(event, types.Message):
+                await send_notice(event.bot, chat.id, f"{ui.PROTECTED} {text}")
+            else:
+                await event.answer(text)
             return None
         return await handler(event, data)
 

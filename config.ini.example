@@ -13,10 +13,6 @@ PRIVATE_MODE = 1
 # Для облачной базы: postgresql://user:password@host:port/dbname
 DATABASE_URL =
 
-# Необязательно. Публичный адрес бота (https://...) для ссылки доступа ИИ.
-# На Render и Railway определяется сам.
-PUBLIC_URL =
-
 # Необязательно. Ответы ИИ по команде .ai: ключ Gemini (https://aistudio.google.com/apikey).
 GEMINI_API_KEY =
 

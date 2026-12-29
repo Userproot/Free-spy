@@ -186,7 +186,7 @@ class AIChat:
                         raise _ModelUnavailable(error)
                     raise error
                 data = await response.json(content_type=None)
-        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:  # ValueError: вместо JSON пришла страница
             logger.error(f"AI {model} failed: {type(e).__name__}")
             raise _ModelUnavailable(AIError("ИИ не ответил. Попробуйте ещё раз.")) from e
         if self.provider.name == CLAUDE.name:

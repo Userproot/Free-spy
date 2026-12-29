@@ -80,7 +80,7 @@ class FakeSession(BaseSession):
                 if value and getattr(source, "parse_mode", None) == "html":
                     check_html(value, limit)
         if isinstance(method, GetMe):
-            return types.User(id=42, is_bot=True, first_name="Spy", username="spy_bot")
+            return types.BotFullInfo.model_construct(id=42, is_bot=True, first_name="Spy", username="spy_bot")
         if isinstance(method, GetFile):
             return types.File(file_id=method.file_id, file_unique_id="u", file_path="x")
         if isinstance(method, GetBusinessConnection):
@@ -137,9 +137,11 @@ class Harness:
     def user(uid, name=None):
         return {"id": uid, "is_bot": False, "first_name": name or f"User{uid}", "username": f"user{uid}"}
 
-    async def connect(self, owner):
+    async def connect(self, owner, **rights):
+        rights = rights or {"can_reply": True, "can_delete_all_messages": True}
         await self.feed(business_connection={
-            "id": f"conn{owner}", "user": self.user(owner), "user_chat_id": owner, "date": 1, "is_enabled": True})
+            "id": f"conn{owner}", "user": self.user(owner), "user_chat_id": owner, "date": 1, "is_enabled": True,
+            "rights": rights})
 
     def business(self, owner, chat, message_id, outgoing=False, name=None, date=None, **content):
         return {

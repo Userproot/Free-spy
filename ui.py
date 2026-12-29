@@ -6,6 +6,7 @@ import difflib
 import json
 import logging
 import re
+from collections.abc import Sequence
 from html import escape, unescape
 from typing import Union
 
@@ -58,6 +59,14 @@ PROTECTED = _custom_emoji(PROTECTED_EMOJI, "🔒")
 NOTE = _custom_emoji("6030563507299160824", "⚠️")
 FILES = _custom_emoji("6039451237743595514", "📎")
 OFFLINE = _custom_emoji("6028115612163641653", "📋")
+DISCONNECTED = _custom_emoji("6042029429301973188", "⚪️")
+QUESTION = _custom_emoji("6039573425268201570", "❓")
+CONNECTED = _custom_emoji("6039496266180726678", "🟢")
+NO_RIGHTS = _custom_emoji("6030848053177486888", "⚠️")
+SOURCES = _custom_emoji("5888620056551625531", "🔎")
+MIRROR = _custom_emoji("6037475557082403885", "🪞")
+BROADCAST = _custom_emoji("6039422865189638057", "📢")
+BROADCAST_DONE = _custom_emoji("6039381989985882045", "📢")
 
 
 def _verb(kind: str, media_type: str) -> str:
@@ -181,7 +190,10 @@ def reply_line(reply_info: Union[str, None]) -> str:
     """reply_info — JSON из main.extract_reply()."""
     if not reply_info:
         return ""
-    data = json.loads(reply_info)
+    try:
+        data = json.loads(reply_info)
+    except ValueError:  # ключ шифрования сменили, а уведомление всё равно должно прийти
+        return ""
     # У медиа называем тип, а подпись, если есть, ставим следом.
     parts = [MEDIA_NAMES[data["media_type"]]] if data["media_type"] != "text" else []
     if data["text"]:
@@ -267,8 +279,7 @@ BACK = [_button("← Назад", "menu_home")]
 
 
 # Версия на стартовом экране и в уведомлении о перезапуске
-BOT_VERSION = "v.2.0"
-# Сколько раз в день человек может спросить ИИ на ключе владельца бота
+BOT_VERSION = "v.2.1"
 AI_TRIAL_LIMIT = 10  # пробных запросов на человека за всё время, дальше свой ключ
 AI_TRIAL_WARN = 3  # с этого остатка бот предупреждает после каждого запроса
 # Анимированный шпион слева от заголовка: 9 эмодзи складываются в картинку 3×3, по три в строке.
@@ -399,15 +410,55 @@ def connect_screen(bot_username: str) -> tuple[str, InlineKeyboardMarkup]:
         "❹ выбрать чаты, разрешить ответы и удаление</blockquote>"
     )
     return text, InlineKeyboardMarkup(inline_keyboard=[
-        # Открывает «Изменить профиль»: прямой ссылки на «Автоматизацию чатов» у Telegram нет.
-        [InlineKeyboardButton(text="Открыть настройки", url="tg://settings/edit", style="primary")],
+        [rights_button()],
         [_button("← Назад", "menu_welcome")],
     ])
 
 
-def connected_screen() -> tuple[str, InlineKeyboardMarkup]:
-    return "👁 <b>Бот подключён</b>", InlineKeyboardMarkup(
-        inline_keyboard=[[_button("Главное меню", "menu_home", "primary")]])
+# Право бота: как оно называется в русском Telegram и что без него не работает.
+# «Удаление входящих» разрешает удалять любые сообщения, «Удаление исходящих» только те, что отправил сам бот.
+RIGHTS = {
+    "can_reply": ("Ответы на сообщения", "без них ИИ не ответит в чате, и не отправить сообщение с запретом пересылки"),
+    "can_delete_all_messages": ("Удаление входящих", "без него в чате останутся ваши точки и команды <code>.ai мне</code>"),
+}
+RIGHTS_PATH = "Изменить профиль → Автоматизация чатов"
+
+
+def how_to_allow(right: str) -> str:
+    return f"Включите «{RIGHTS[right][0]}» в Telegram: {RIGHTS_PATH}."
+
+
+def rights_button() -> InlineKeyboardButton:
+    # Открывает «Изменить профиль»: прямой ссылки на «Автоматизацию чатов» у Telegram нет.
+    return InlineKeyboardButton(text="Открыть настройки", url="tg://settings/edit", style="primary")
+
+
+def connected_screen(missing: Sequence[str] = ()) -> tuple[str, InlineKeyboardMarkup]:
+    """missing — каких прав из RIGHTS владелец боту не дал."""
+    if not missing:
+        return f"{CONNECTED} <b>Бот подключён</b>", InlineKeyboardMarkup(
+            inline_keyboard=[[_button("Главное меню", "menu_home", "primary")]])
+    lines = "\n".join(f"{number} <b>{RIGHTS[right][0]}</b>, {RIGHTS[right][1]}" for number, right in zip("❶❷", missing))
+    return (
+        f"{NO_RIGHTS} <b>Бот подключён, но не хватает разрешений</b>\n\n{lines}\n\nВключить: <b>{RIGHTS_PATH}</b>",
+        InlineKeyboardMarkup(inline_keyboard=[[rights_button()], [_button("Главное меню", "menu_home")]]),
+    )
+
+
+def disconnected_screen(cleanup_days: int) -> tuple[str, InlineKeyboardMarkup]:
+    return (
+        f"{DISCONNECTED} <b>Бот отключён от вашего аккаунта</b>\n\n"
+        f"Новых уведомлений не будет. Сохранённая переписка сотрётся сама через {_days(cleanup_days)}.",
+        InlineKeyboardMarkup(inline_keyboard=[[_button("Стереть сейчас", "forget_ask")]]),
+    )
+
+
+def forget_screen() -> tuple[str, InlineKeyboardMarkup]:
+    return (
+        f"{TRASH} <b>Стереть сохранённую переписку?</b>\n\n"
+        "Бот удалит у себя все сообщения, файлы и имена собеседников. Вернуть их не получится, в самих чатах ничего не изменится.",
+        InlineKeyboardMarkup(inline_keyboard=[[_button("Стереть", "forget_yes", "danger"), _button("Оставить", "forget_no")]]),
+    )
 
 
 SETTINGS = [
@@ -560,7 +611,7 @@ def ai_menu_button() -> InlineKeyboardMarkup:
 
 def ai_sources(sources: list[tuple[str, str]]) -> str:
     """Строка со ссылками. sources — название и адрес, их даёт поиск, а не ИИ."""
-    return "🔎 " + ", ".join(f'<a href="{escape(url)}">{escape(name)}</a>' for name, url in sources)
+    return f"{SOURCES} " + ", ".join(f'<a href="{escape(url)}">{escape(name)}</a>' for name, url in sources)
 
 
 def ai_chat_answer(answer: str, sources: Union[list[tuple[str, str]], None] = None) -> str:
@@ -583,30 +634,17 @@ def ai_answer(
 def ai_problem(chat: str, question: str, reason: str, screen: str) -> tuple[str, Union[InlineKeyboardMarkup, None]]:
     names = {"ai": "ИИ", "aikey": "Переписка и ключ"}
     keyboard = InlineKeyboardMarkup(inline_keyboard=[[_button(names[screen], f"menu_{screen}", "primary")]]) if screen else None
-    return f"{ai_title(chat, question)}\n\n{problem(reason)}", keyboard
+    # Вопрос почти целиком: команду «.ai мне» бот из чата уже убрал, а её, возможно, захотят повторить.
+    return f"{ai_title(chat, question, 3000)}\n\n{problem(reason)}", keyboard
 
 
-def ai_title(chat: str, question: str) -> str:
+def ai_title(chat: str, question: str, limit: int = 300) -> str:
     title = f'{_custom_emoji(AI_EMOJI, "🤖")} <b>ИИ в чате</b>\n{PERSON} {chat}'
-    return f"{title}\n❓ {escape(split_text(question, 300)[0])}" if question else title
+    return f"{title}\n{QUESTION} {escape(split_text(question, limit)[0])}" if question else title
 
 
-def ai_link_screen(url: str) -> tuple[str, InlineKeyboardMarkup]:
-    safe = escape(url)
-    text = (
-        "🤖 <b>Ссылка для ИИ готова</b>\n\n"
-        f"<code>{safe}</code>\n\n"
-        "<b>Claude</b>\nНастройки → Коннекторы → Добавить свой коннектор → вставьте ссылку.\n\n"
-        f"<b>Claude Code</b>\n<code>claude mcp add --transport http free-spy {safe}</code>\n\n"
-        "⚠️ Ссылка работает как пароль: кто её знает, тот читает ваши переписки. "
-        "Сохраните её и удалите это сообщение."
-    )
-    if not url.startswith("https://"):
-        text += (
-            "\n\nℹ️ У бота нет публичного адреса, поэтому ссылка сработает только на этом компьютере. "
-            "Для Claude в браузере и телефоне задайте <code>PUBLIC_URL</code> с адресом https."
-        )
-    return text, InlineKeyboardMarkup(inline_keyboard=[BACK])
+def key_accepted(text: str) -> str:
+    return f'{_custom_emoji(CHECK_EMOJI, "✅")} {escape(text)}'
 
 
 def _days(count: int) -> str:
@@ -623,7 +661,7 @@ def security_screen(cleanup_days: int, transcription: str) -> tuple[str, InlineK
         f"{_spy_title('ПРИВАТНОСТЬ')}"
         "❶ Тексты и имена зашифрованы\n"
         "❷ Фото, видео и голосовые без шифра\n"
-        f"❸ Через {_days(cleanup_days)} всё стирается\n"
+        f"❸ Переписка и имена стираются через {_days(cleanup_days)}\n"
         "❹ Ключ у владельца бота, он может всё прочитать\n"
         "❺ Ваши сообщения хранит, если их читает ИИ или на них ответили\n"
         f"{voice}\n"
@@ -639,7 +677,7 @@ def security_screen(cleanup_days: int, transcription: str) -> tuple[str, InlineK
 
 def mirror_screen(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
     text = (
-        "🪞 <b>Своя копия бота</b>\n\n"
+        f"{MIRROR} <b>Своя копия бота</b>\n\n"
         "Переписка будет храниться только в вашей базе, а бот будет отвечать только вам.\n\n"
         "1. Создайте бота в @BotFather командой <code>/newbot</code> и скопируйте токен.\n"
         "2. Там же включите для него <b>Business Mode</b> (Bot Settings).\n"
