@@ -6,7 +6,7 @@ services:
   - type: web
     name: free-spy
     runtime: python
-    buildCommand: pip install -r requirements.txt
+    buildCommand: pip install -r requirements.txt && python speech/install.py
     startCommand: python main.py
     plan: free
     envVars:

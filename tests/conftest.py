@@ -3,6 +3,7 @@
 База — SQLite во временной папке. Чтобы проверить PostgreSQL, задайте TEST_DATABASE_URL
 с адресом пустой базы: таблицы в ней будут пересозданы.
 """
+import asyncio
 import os
 import sys
 import tempfile
@@ -16,7 +17,7 @@ sys.path.insert(0, ROOT)
 os.environ.update(
     BOT_TOKEN="42:TEST", USER_ID="1", ENCRYPTION_KEY=Fernet.generate_key().decode(),
     DATABASE_URL=os.environ.get("TEST_DATABASE_URL", ""), PRIVATE_MODE="0",
-    TRANSCRIBE_API_KEY="", RACE_CONDITION_RETRY_ATTEMPTS="2", RACE_CONDITION_RETRY_DELAY="0.01",
+    TRANSCRIBE_API_KEY="", GEMINI_API_KEY="", RACE_CONDITION_RETRY_ATTEMPTS="2", RACE_CONDITION_RETRY_DELAY="0.01",
     TIMEZONE_NAME="Europe/Moscow",
 )
 
@@ -27,14 +28,17 @@ from aiogram.client.session.base import BaseSession
 from aiogram.methods import GetBusinessConnection, GetFile, GetMe
 
 import main
+import transcriber
 import ui
 
 # Тесты пересоздают таблицы. Настоящую базу из config.ini они трогать не должны.
 main.DATABASE_URL = os.environ.get("TEST_DATABASE_URL", "")
 main.DB_PATH = os.path.join(tempfile.mkdtemp(), "messages.db")
 main.transcriber.api_key = ""
+transcriber.SPEECH_PROGRAM = ""  # на этом компьютере расшифровка может быть установлена
+main.ai_chat.key = ""
 
-ALLOWED_TAGS = {"b", "i", "s", "u", "code", "blockquote"}
+ALLOWED_TAGS = {"b", "i", "s", "u", "code", "blockquote", "tg-emoji", "a"}
 
 
 class TagChecker(HTMLParser):
@@ -62,7 +66,8 @@ def check_html(text: str, limit: int):
 class FakeSession(BaseSession):
     def __init__(self):
         super().__init__()
-        self.calls, self.fail, self.files = [], {}, b"media-bytes"
+        self.calls, self.fail, self.files, self.rights = [], {}, b"media-bytes", None
+        self.custom_emoji = True
 
     async def make_request(self, bot, method, timeout=None):
         name = type(method).__name__
@@ -70,20 +75,32 @@ class FakeSession(BaseSession):
             raise self.fail[name].pop(0)
         self.calls.append(method)
         for field, limit in (("text", ui.MESSAGE_LIMIT), ("caption", ui.CAPTION_LIMIT)):
-            value = getattr(method, field, None)
-            if value and getattr(method, "parse_mode", None) == "html":
-                check_html(value, limit)
+            for source in (method, getattr(method, "media", None)):
+                value = getattr(source, field, None)
+                if value and getattr(source, "parse_mode", None) == "html":
+                    check_html(value, limit)
         if isinstance(method, GetMe):
             return types.User(id=42, is_bot=True, first_name="Spy", username="spy_bot")
         if isinstance(method, GetFile):
             return types.File(file_id=method.file_id, file_unique_id="u", file_path="x")
         if isinstance(method, GetBusinessConnection):
-            raise RuntimeError("connection not found")
+            if self.rights is None:
+                raise RuntimeError("connection not found")
+            return types.BusinessConnection(
+                id=method.business_connection_id, user=types.User(id=1, is_bot=False, first_name="x"),
+                user_chat_id=1, date=1, is_enabled=True, rights=types.BusinessBotRights(**self.rights))
         if name.startswith("Send") or name.startswith("EditMessage"):
             chat_id = getattr(method, "chat_id", None) or 1
+            caption = getattr(method, "caption", None) or getattr(getattr(method, "media", None), "caption", None) or ""
+            text = getattr(method, "text", None) or ""
+            emoji = [types.MessageEntity(type="custom_emoji", offset=0, length=1, custom_emoji_id="1")]
             return types.Message(
                 message_id=len(self.calls) + 1000, date=datetime.now(timezone.utc),
-                chat=types.Chat(id=chat_id, type="private"), text="x",
+                chat=types.Chat(id=chat_id, type="private"), text=None if caption else "x",
+                entities=emoji if self.custom_emoji and "<tg-emoji" in text else None,
+                animation=types.Animation(file_id="uploaded", file_unique_id="u", width=16, height=9, duration=1)
+                if name == "SendAnimation" else None,
+                caption_entities=emoji if self.custom_emoji and "<tg-emoji" in caption else None,
             ).as_(bot)
         return True
 
@@ -112,7 +129,9 @@ class Harness:
 
     async def settle(self):
         while main.background_tasks:
-            await __import__("asyncio").gather(*main.background_tasks)
+            await asyncio.gather(*main.background_tasks)
+            # gather() уже законченных задач не отдаёт управление, и без паузы цикл стал бы вечным.
+            await asyncio.sleep(0)
 
     @staticmethod
     def user(uid, name=None):
@@ -162,6 +181,7 @@ async def bot(monkeypatch):
     monkeypatch.setattr(main, "video_slots", __import__("asyncio").Semaphore(2))
     monkeypatch.setattr(main, "DOWNLOADS_DIR", tempfile.mkdtemp())
     monkeypatch.setattr(main, "IS_BOOTING", False)
+    monkeypatch.setattr(main, "_pictures", {})
     main.ConnectionsDB._cache.clear()
     await main.run_db(lambda c: [
         c.execute(f"DROP TABLE IF EXISTS {t}")

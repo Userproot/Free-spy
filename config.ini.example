@@ -17,6 +17,9 @@ DATABASE_URL =
 # На Render и Railway определяется сам.
 PUBLIC_URL =
 
+# Необязательно. Ответы ИИ по команде .ai: ключ Gemini (https://aistudio.google.com/apikey).
+GEMINI_API_KEY =
+
 # Необязательно. Расшифровка голосовых: ключ Groq (https://console.groq.com/keys).
 TRANSCRIBE_API_KEY =
 # Другой сервис с API в формате OpenAI:

@@ -1,7 +1,8 @@
 """Расшифровка аудио в текст.
 
-Два варианта:
+Варианты, по порядку:
 * внешний сервис с API в формате OpenAI (по умолчанию Groq), если задан ключ;
+* tinyasr на самом сервере, если запускали speech/install.py;
 * модель Whisper на самом сервере, если установлен пакет faster-whisper.
 """
 import asyncio
@@ -15,6 +16,12 @@ from typing import Union
 import aiohttp
 
 logger = logging.getLogger(__name__)
+
+SPEECH_FOLDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "speech")
+SPEECH_PROGRAM = os.path.join(SPEECH_FOLDER, "bin", "speech")
+SPEECH_MODELS = os.path.join(SPEECH_FOLDER, "models")
+# На бесплатном Render минута речи может занимать около полуминуты, а записи идут по очереди.
+SPEECH_SEC = 20 * 60
 
 API_FORMATS = {"flac", "mp3", "mp4", "mpeg", "mpga", "m4a", "ogg", "wav", "webm"}
 
@@ -36,6 +43,8 @@ class Transcriber:
     def mode(self) -> Union[str, None]:
         if self.api_key:
             return "api"
+        if os.access(SPEECH_PROGRAM, os.X_OK):
+            return "tinyasr"
         return "local" if importlib.util.find_spec("faster_whisper") else None
 
     async def transcribe(self, path: str, file_name: str) -> str:
@@ -46,6 +55,8 @@ class Transcriber:
             try:
                 if self.mode == "api":
                     text = await self._via_api(path, file_name)
+                elif self.mode == "tinyasr":
+                    text = await self._via_tinyasr(path)
                 else:
                     text = await asyncio.to_thread(self._via_local, path)
             except TranscriptionError:
@@ -101,6 +112,43 @@ class Transcriber:
         if proc.returncode != 0:
             raise TranscriptionError("В этом файле нет звука, который можно распознать.")
         return target
+
+    @staticmethod
+    async def _via_tinyasr(path: str) -> str:
+        """ffmpeg отдаёт звук сразу в программу расшифровки, без временных файлов."""
+        if not shutil.which("ffmpeg"):
+            raise TranscriptionError("Для расшифровки на сервере нужен ffmpeg.")
+        processes = []
+        sound_in, sound_out = os.pipe()
+        try:
+            try:
+                processes.append(await asyncio.create_subprocess_exec(
+                    "ffmpeg", "-v", "error", "-i", path, "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "-",
+                    stdin=asyncio.subprocess.DEVNULL, stdout=sound_out,
+                ))
+                # nice: пока идёт расшифровка, бот должен отвечать на остальное.
+                processes.append(await asyncio.create_subprocess_exec(
+                    "nice", "-n", "19", SPEECH_PROGRAM, SPEECH_MODELS,
+                    stdin=sound_in, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                ))
+            finally:
+                # Иначе программа не узнает, что звук закончился.
+                os.close(sound_in)
+                os.close(sound_out)
+            ffmpeg, speech = processes
+            text, error = await asyncio.wait_for(speech.communicate(), SPEECH_SEC)
+            if speech.returncode != 0:
+                raise RuntimeError(f"tinyasr exited with {speech.returncode}: {error.decode(errors='replace')[:300]}")
+            if await ffmpeg.wait() != 0:
+                raise TranscriptionError("В этом файле нет звука, который можно распознать.")
+            return text.decode()
+        except asyncio.TimeoutError as e:
+            raise TranscriptionError("Запись слишком длинная, расшифровать не получилось.") from e
+        finally:
+            for process in processes:
+                if process.returncode is None:
+                    process.kill()
+                    await process.wait()
 
     def _via_local(self, path: str) -> str:
         from faster_whisper import WhisperModel

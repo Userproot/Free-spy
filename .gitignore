@@ -26,3 +26,10 @@ test/
 # Files saved by the bot
 downloads/
 .pytest_cache/
+
+# Расшифровка речи: собирает speech/install.py
+speech/bin/
+speech/models/
+
+# Записи экрана для заставки: в них чужой Telegram ID
+assets/intro/clips/
