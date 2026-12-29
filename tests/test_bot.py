@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 import pytest_asyncio
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter
-from aiogram.methods import SendMessage
+from aiogram.methods import GetMe, SendMessage
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
@@ -1620,6 +1620,18 @@ async def test_connect_button_only_until_connected(bot):
     await bot.press(OWNER, "status")
     assert "отключён" in bot.session.sent("AnswerCallbackQuery")[-1].text
     assert await first_button() == "Подключить"
+
+
+async def test_connection_to_previous_bot_does_not_count(bot):
+    await main.ConnectionsDB.add_or_update("old", OWNER)
+    main.ConnectionsDB._cache.clear()
+    error = TelegramBadRequest(method=GetMe(), message="Bad Request: BUSINESS_CONNECTION_INVALID")
+    bot.session.fail["GetBusinessConnection"] = [error]
+    assert not await main.ConnectionsDB.is_connected(OWNER, bot.bot)
+    assert await main.ConnectionsDB.is_connected(OWNER, bot.bot)  # Telegram не ответил
+    bot.session.rights = {}
+    assert await main.ConnectionsDB.is_connected(OWNER, bot.bot)
+    assert "old" in main.ConnectionsDB._cache
 
 
 async def test_start_media_is_replaced_by_gif_and_uploaded_once(bot, monkeypatch, tmp_path):

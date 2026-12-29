@@ -490,8 +490,23 @@ class ConnectionsDB:
         return await run_db(_get)
 
     @classmethod
-    async def is_connected(cls, user_id: int) -> bool:
-        return bool(await cls.get_ids(user_id))
+    async def is_connected(cls, user_id: int, bot: Bot) -> bool:
+        """В базе могут быть подключения к прежнему боту с тем же хранилищем, поэтому незнакомые сверяем с Telegram."""
+        for connection_id in await cls.get_ids(user_id):
+            if connection_id in cls._cache:
+                return True
+            try:
+                connection = await bot.get_business_connection(connection_id)
+            except TelegramBadRequest as e:
+                logger.info(f"Connection belongs to another bot or is gone: {e}")
+                continue
+            except Exception as e:
+                logger.warning(f"Failed to check business connection: {e}")
+                return True  # Telegram не ответил: верим базе
+            if connection.is_enabled:
+                cls._cache[connection_id] = user_id
+                return True
+        return False
 
 
 class SystemStateDB:
@@ -1881,7 +1896,7 @@ async def get_screen(name: str, user_id: int, bot: Bot) -> tuple[str, types.Inli
         return ui.security_screen(CLEANUP_DAYS, transcriber.mode or "")
     if name == "mirror":
         return ui.mirror_screen(user_id)
-    return ui.home_screen(await ConnectionsDB.is_connected(user_id))
+    return ui.home_screen(await ConnectionsDB.is_connected(user_id, bot))
 
 
 async def open_screen(message: types.Message, name: str, user_id: int, bot: Bot):
@@ -1893,16 +1908,16 @@ async def open_screen(message: types.Message, name: str, user_id: int, bot: Bot)
         await SystemStateDB.set_value(f"connect_window_{user_id}", str(sent.message_id))
 
 
-async def first_screen(user_id: int) -> str:
+async def first_screen(user_id: int, bot: Bot) -> str:
     """Пока бот не подключён, человека встречает приветствие, потом сразу меню."""
-    return "home" if await ConnectionsDB.is_connected(user_id) else "welcome"
+    return "home" if await ConnectionsDB.is_connected(user_id, bot) else "welcome"
 
 
 @router.message(CommandStart())
 async def start_command(message: types.Message, bot: Bot):
     user_id = message.from_user.id
     await UserSettingsDB.get_settings(user_id)
-    await open_screen(message, await first_screen(user_id), user_id, bot)
+    await open_screen(message, await first_screen(user_id, bot), user_id, bot)
 
 
 @router.message(Command("settings", "ai", "help"))
@@ -1936,9 +1951,9 @@ async def menu_callback(callback_query: types.CallbackQuery, bot: Bot):
         extra = {dialog.menu.message_id, *dialog.extra_messages} - {message.message_id}
         spawn(delete_messages(bot, user_id, sorted(extra)))
     if name == "welcome":
-        name = await first_screen(user_id)
+        name = await first_screen(user_id, bot)
     if name == "protectto":
-        if not await ConnectionsDB.is_connected(user_id):
+        if not await ConnectionsDB.is_connected(user_id, bot):
             await callback_query.answer("Сначала подключите бота: кнопка «Подключить» в главном меню", show_alert=True)
             return
         _protect_dialogs[user_id] = ProtectDialog(message)
@@ -1970,9 +1985,9 @@ async def switch_screen(message: types.MaybeInaccessibleMessage, name: str, user
 
 
 @router.callback_query(F.data == "status")
-async def status_callback(callback_query: types.CallbackQuery):
+async def status_callback(callback_query: types.CallbackQuery, bot: Bot):
     """Кнопка «Подключён» только показывает состояние. Меню могло устареть, поэтому сверяемся с базой."""
-    connected = await ConnectionsDB.is_connected(callback_query.from_user.id)
+    connected = await ConnectionsDB.is_connected(callback_query.from_user.id, bot)
     await callback_query.answer("Бот подключён и работает" if connected else "Бот отключён. Отправьте /start")
 
 
