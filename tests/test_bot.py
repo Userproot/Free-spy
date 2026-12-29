@@ -399,6 +399,7 @@ def warnings(bot):
 async def test_protect_dialog_cleans_up(bot, monkeypatch):
     monkeypatch.setattr(main, "_protect_dialogs", {})
     monkeypatch.setattr(main, "PROTECT_DONE_SEC", 0)
+    monkeypatch.setattr(main, "PROTECT_PROBLEM_SEC", 0)
     await bot.connect(OWNER)
     await bot.receive(OWNER, FRIEND, 1, text="привет")
     bot.session.rights = {"can_reply": True}
@@ -433,14 +434,14 @@ async def test_protect_dialog_cleans_up(bot, monkeypatch):
     menu = bot.session.sent("EditMessageMedia", "EditMessageCaption")[-1]
     assert menu.message_id == 7 and menu.reply_markup.inline_keyboard[0][0].callback_data == "menu_protectto"
 
-    # Не отправилось: причина и само сообщение остаются.
+    # Не отправилось: само сообщение остаётся, а причина исчезает чуть позже.
     tags = await dialog()
     bot.session.rights = {}
     await bot.direct(OWNER, text="секрет")
     await bot.settle()
     notices = [number for _, number in kept]
     assert "не хватает прав" in kept[-1][0]
-    assert [sorted(ids) for ids in deleted()] == [sorted(tags + notices[:2])]
+    assert [sorted(ids) for ids in deleted()] == [sorted(tags + notices[:2]), notices[2:]]
 
     # Отмена: остаётся только сообщение, в котором её нажали.
     tags = await dialog()
@@ -453,6 +454,7 @@ async def test_protect_dialog_cleans_up(bot, monkeypatch):
 async def test_protect_dialog(bot, monkeypatch, speech):
     monkeypatch.setattr(main, "_protect_dialogs", {})
     monkeypatch.setattr(main, "PROTECT_DONE_SEC", 0)
+    monkeypatch.setattr(main, "PROTECT_PROBLEM_SEC", 0)
 
     async def ask(tag):
         await bot.press(OWNER, "menu_protectto", **PICTURE)
@@ -518,6 +520,7 @@ async def send_protected(bot, monkeypatch):
     """Проходит весь путь кнопки «Отправить» и возвращает всё, что бот после этого прислал."""
     monkeypatch.setattr(main, "_protect_dialogs", {})
     monkeypatch.setattr(main, "PROTECT_DONE_SEC", 0)
+    monkeypatch.setattr(main, "PROTECT_PROBLEM_SEC", 0)
     await bot.connect(OWNER)
     await bot.receive(OWNER, FRIEND, 1, text="привет")
     bot.session.rights = {"can_reply": True}

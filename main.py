@@ -1189,21 +1189,22 @@ def protect_person(chat_id: int, profile: dict) -> str:
 
 async def send_protected_to(
     owner_id: int, source: types.Message, chat_id: int, profile: dict,
-) -> Union[types.Message, None]:
-    """Отправляет source человеку от имени владельца. Возвращает уведомление «Отправлено», а при неудаче None."""
+) -> tuple[bool, types.Message]:
+    """Отправляет source человеку от имени владельца. Возвращает, получилось ли, и уведомление об этом."""
     bot, person = source.bot, f"{ui.PERSON} {protect_person(chat_id, profile)}"
     try:
         copy = await send_protected_copy(source, owner_id, chat_id)
     except ProtectError as e:
-        await send_notice(bot, owner_id, f"{ui.PROTECTED} <b>Запрет пересылки</b>\n{person}\n\n{ui.problem(str(e))}")
-        return None
+        return False, await send_notice(
+            bot, owner_id, f"{ui.PROTECTED} <b>Запрет пересылки</b>\n{person}\n\n{ui.problem(str(e))}")
     if await AIChatDB.keeps_outgoing(owner_id):
         await MessageStore.add(make_record(copy, owner_id, outgoing=True))
-    return await send_notice(bot, owner_id, f"{ui.PROTECTED} <b>Отправлено с запретом пересылки</b>\n{person}")
+    return True, await send_notice(bot, owner_id, f"{ui.PROTECTED} <b>Отправлено с запретом пересылки</b>\n{person}")
 
 
 PROTECT_DIALOG_SEC = 600
 PROTECT_DONE_SEC = 5  # сколько висит «Отправлено»
+PROTECT_PROBLEM_SEC = 15  # сколько висит отказ: его нужно успеть прочитать
 
 
 @dataclass
@@ -1269,11 +1270,10 @@ async def protect_dialog_message(message: types.Message, bot: Bot, dialog: Prote
     if not _protect_dialogs.pop(owner_id, None):
         return
     profile = (await ChatsDB.get_profiles(owner_id)).get(dialog.chat_id, {})
-    done = await send_protected_to(owner_id, message, dialog.chat_id, profile)
-    # Если отправить не вышло, причину и само сообщение оставляем: его, возможно, захотят отправить ещё раз.
+    done, notice = await send_protected_to(owner_id, message, dialog.chat_id, profile)
+    # Если отправить не вышло, само сообщение оставляем: его, возможно, захотят отправить ещё раз.
     await delete_messages(bot, owner_id, dialog.extra_messages + ([message.message_id] if done else []))
-    if done:
-        spawn(delete_messages(bot, owner_id, [done.message_id], PROTECT_DONE_SEC))
+    spawn(delete_messages(bot, owner_id, [notice.message_id], PROTECT_DONE_SEC if done else PROTECT_PROBLEM_SEC))
     await switch_screen(dialog.menu, "protect", owner_id, bot)
 
 
