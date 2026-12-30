@@ -31,5 +31,5 @@ downloads/
 speech/bin/
 speech/models/
 
-# Записи экрана для заставки: в них чужой Telegram ID
+# Исходники заставки
 assets/intro/clips/
